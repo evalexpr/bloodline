@@ -1,0 +1,66 @@
+namespace bloodline
+
+priv extern service WindowTest {
+    fn set_env(name: std.ffi.CStr, value: std.ffi.CStr, overwrite: i32) -> i32 = "SDL_setenv"
+    fn position(window: u64, mut x: i32, mut y: i32) = "SDL_GetWindowPosition"
+    fn push(mut event: Event) -> i32 = "SDL_PushEvent"
+}
+
+priv fn send_event(move event: Event, expected: i32) -> [i32; 5] needs { WindowTest, Canvas } {
+    assert WindowTest.push(mut event) == 1
+    let words = [0i32; 5]
+    let kind = Canvas.poll(mut words)
+    while kind != 0 && kind != expected { kind = Canvas.poll(mut words) }
+    assert kind == expected
+    words
+}
+
+priv fn press_key(key: i32, mods: i32, code: i32) needs { WindowTest, Canvas } {
+    let data = send_event(Event { kind: 0x300, x: key, y: mods }, 2)
+    assert data[0] == code
+}
+
+test "SDL window, input and screenshots" {
+    provide { std.sys.Host, std.Unsafe, Native, WindowTest, Math } { provide { LiveCanvas } {
+        assert WindowTest.set_env(c"SDL_VIDEODRIVER", c"dummy", 1) == 0
+        assert WindowTest.set_env(c"SDL_RENDER_DRIVER", c"software", 1) == 0
+        let tmp = std.test.TempDir.with_prefix("bloodline-window")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        assert Canvas.open(400, 300, 2 | 8 | 16, 0, "20x35", "Test", "", "", 25) == 1
+        let window = Canvas.window()
+        assert window != 0
+        let flags = Native.flags(window)
+        assert (flags & 16) != 0 && (flags & 32) == 0 && (flags & 1) == 0
+        let x = 0i32
+        let y = 0i32
+        WindowTest.position(window, mut x, mut y)
+        assert x == 20 && y == 35
+        Canvas.begin(0x112233, 1.0)
+        Canvas.dot(200.0, 150.0, 30.0, 0xff4499, 1.0)
+        assert Canvas.present() == 1
+        for key in [107i32, 32, 9, 27] { press_key(key, 0, key) }
+        press_key(0x40000000 | 87, 0, 1003)
+        press_key(0x40000000 | 86, 0, 1004)
+        press_key(0x40000000 | 69, 0, 1001)
+        assert Canvas.shot(tmp.path()) == 1
+        let png = std.sys.Fs.read(tmp.join("bloodline-0001.png")?)?
+        assert png.len() > 24 && png[0] == 137 && png[1] == 'P'
+        press_key(13, 0x300, 1002)
+        Canvas.fullscreen()
+        assert (Native.flags(window) & 1) != 0
+        Canvas.fullscreen()
+        assert (Native.flags(window) & 1) == 0
+        Canvas.cursor(0)
+        assert Native.cursor(-1) == 0
+        Canvas.cursor(1)
+        assert Native.cursor(-1) == 1
+        let mouse = send_event(Event { kind: 0x401, state: 3, x: 70, y: 81 }, 4)
+        assert mouse[0] == 70 && mouse[1] == 81 && mouse[2] == 3
+        let motion = send_event(Event { kind: 0x400, state: 4, x: 71, y: 78, dx: 1, precise_y: std.f32.from_bits(0xfffffffd) }, 3)
+        assert motion[2] == 3 && motion[3] == 1 && motion[4] == -3
+        let wheel = send_event(Event { kind: 0x403, x: -1, precise_y: -1.0 }, 6)
+        assert wheel[0] == -1
+        let _ = send_event(Event { kind: 0x100 }, 1)
+        assert Canvas.close() == 1
+    } }
+}

@@ -417,7 +417,7 @@ def check(directory, reference):
 def controls():
     """Run the companion tests instead of counting the presence of flags."""
     window = command("make", "-C", ROOT, "window-test", timeout=300)
-    assert b"SDL window, input and screenshot checks passed" in window
+    assert b"executed=1 passed=1" in window, window
     command("make", "-C", ROOT, "test", timeout=300)
     return {
         "window-position",

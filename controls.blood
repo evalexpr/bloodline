@@ -209,7 +209,7 @@ pub fn keypress(k: i32, mut v: View, mut r: Replay, mut s: Settings, h: History)
         '>' | '.' => s.time_scale = std.num.min(32.0, s.time_scale * 1.25),
         '+' | '=' => r.speed = std.num.min(1024.0, r.speed * 2.0),
         '-' => r.speed = std.num.max(0.001, r.speed * 0.5),
-        1001 => { let _ = Canvas.shot() },
+        1001 => { let _ = Canvas.shot(".") },
         1002 => Canvas.fullscreen(),
         1003 => v.zoom = std.num.min(30.0, v.zoom * 1.2),
         1004 => v.zoom = std.num.max(0.05, v.zoom / 1.2),

@@ -1,0 +1,162 @@
+namespace bloodline
+
+priv fn finish_video(move child: std.sys.IoChild) -> bool needs { std.sys.Process } {
+    let status = child.close_exit() ?? std.sys.Exit.Unknown
+    status is .Code(0)
+}
+
+@c_fn("bl_png_write")
+pub fn bl_png_write(fd: u64, data: u64, size: u32) -> i32 {
+    provide { Native } {
+        let done: u64 = 0
+        while done < size.to_u64() {
+            let n = try { Native.write(fd.to_i32(), data + done, size.to_u64() - done)? } catch {
+                std.os.Errno { code } => if code == 4 { continue } else { return 11 },
+            }
+            if n == 0 { return 11 }
+            done += n.to_u64()
+        }
+        0
+    }
+}
+
+priv fn canvas_png(surface: u64, fd: i32) -> bool needs { Native } {
+    Native.write_png(surface, Native.writer(), fd.to_u64()) == 0
+}
+
+priv fn canvas_shot(f: Frame, directory: str) -> i32 needs { Native, std.sys.Fs, std.sys.Stdio } {
+    if f.surface == 0 { return 0 }
+    for n in 1..10000 {
+        let digits = "$n"
+        let zeros = "0000"
+        let name = "$directory/bloodline-${zeros[digits.len()..]}$digits.png"
+        let fd = try { std.sys.Fs.open(name, .CreateNew)? } catch {
+            std.sys.IoError { kind, .. } => if kind is .Exists { continue } else { return 0 },
+        }
+        let ok = canvas_png(f.surface, fd.borrow().raw_fd())
+        try { std.sys.Fs.close(move fd)? } catch { std.sys.IoError { .. } => { ok = false } }
+        if !ok {
+            let _ = (try std.sys.Fs.remove(name)).ok()
+            return 0
+        }
+        let _ = (try std.sys.Stdio.write_err_bytes("bloodline: wrote screenshot $name\n")).ok()
+        return 1
+    }
+    0
+}
+
+priv fn sink_open(mut c: CanvasState, path: str, rate: i32) -> bool needs { Native, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio } {
+    if path == "-" && Native.isatty(1) != 0 {
+        std.sys.Stdio.eprintln("bloodline: refusing to write frames to a terminal; redirect stdout or name a file")
+        return false
+    }
+    let w = c.frame.pw
+    let h = c.frame.ph
+    if c.frame.sink is .Video {
+        let fps = if rate > 0 { rate } else { 60 }
+        let cmd = std.sys.command("ffmpeg")
+        // IoChild holds a scoped SIGPIPE guard until the encoder is reaped.
+        let opts = std.sys.SpawnOptions.piped()
+        opts.stdout = .Inherit
+        opts.stderr = .Inherit
+        cmd.args = ["-hide_banner", "-loglevel", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24",
+            "-video_size", "${w}x$h", "-framerate", "$fps", "-i", "pipe:0", "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2",
+            "-c:v", "libx264", "-preset", "medium", "-crf", "18", "-pix_fmt", "yuv420p", "-movflags",
+            if path == "-" { "frag_keyframe+empty_moov" } else { "+faststart" }, "-f", "mp4",
+            if path == "-" { "pipe:1" } else if path.starts_with("-") { "./$path" } else { path.clone() }]
+        let child = try { std.sys.spawn_io(cmd, opts)? } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("bloodline: cannot start ffmpeg; check that it is installed and on PATH")
+                return false
+            },
+        }
+        let old = std.mem.replace(mut c.video, .Some(child))
+        match move old { .Some(p) => p.abort(), .None => {} }
+    } else if path != "-" {
+        let fd = try { std.sys.Fs.open(path, .Truncate)? } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("bloodline: cannot write output '$path'")
+                return false
+            },
+        }
+        let old = std.mem.replace(mut c.file, .Some(fd))
+        match move old { .Some(other) => std.sys.Fs.close_quiet(move other), .None => {} }
+    }
+    if !(c.frame.sink is .Png) {
+        if c.frame.sink is .Ppm {
+            c.frame.rgb = std.bytes.of_str("P6\n$w $h\n255\n")
+            c.frame.header = c.frame.rgb.len()
+        }
+        c.frame.rgb.resize_u8(c.frame.header + w.to_u64() * h.to_u64() * 3, 0)
+        let watcher = try { std.sys.Signals.open([.Int, .Term])? } catch { std.sys.IoError { .. } => return false }
+        let old = std.mem.replace(mut c.signals, .Some(watcher))
+        match move old {
+            .Some(prev) => try { prev.close()? } catch { std.sys.IoError { .. } => return false },
+            .None => {},
+        }
+    }
+    true
+}
+
+priv fn write_video(mut pipe: Option<std.sys.IoChild>, bytes: [u8]) -> bool needs { std.sys.Process } {
+    let held = std.mem.replace(mut pipe, .None)
+    let child = match move held { .Some(p) => p, .None => return false }
+    let ok = try { child.write_all(bytes)?; true } catch { std.sys.IoError { .. } => false }
+    let old = std.mem.replace(mut pipe, .Some(child))
+    match move old { .Some(p) => p.abort(), .None => {} }
+    ok
+}
+
+priv fn canvas_present(mut c: CanvasState) -> i32 needs { Native, std.Unsafe, std.sys.Process, std.sys.Fs, std.sys.Stdio } {
+    if !c.frame.active || c.frame.failed || Native.status(c.frame.cr) != 0 { return 0 }
+    c.frame.number += 1
+    Native.flush(c.frame.surface)
+    let ok = match c.frame.sink {
+        .Window => window_present(mut c.frame),
+        .Png => save_last(mut c.frame),
+        .Ppm | .Video => {
+            pack_rgb(mut c.frame)
+            if c.frame.sink is .Video {
+                write_video(mut c.video, c.frame.rgb.view_of())
+            } else {
+                try {
+                    if c.file is .Some(fd) { std.sys.Fs.write_all(fd, c.frame.rgb.view_of())? }
+                    else { std.sys.Stdio.write_out(c.frame.rgb.view_of())? }
+                    true
+                } catch { std.sys.IoError { .. } => false }
+            }
+        },
+    }
+    c.frame.failed = !ok
+    if ok { 1 } else { 0 }
+}
+
+// Retain only the last presented frame. Drawing after present must not affect it.
+priv fn save_last(mut f: Frame) -> bool needs { Native } {
+    if f.last != 0 { Native.destroy_surface(f.last) }
+    f.last = Native.surface(if f.transparent { 0 } else { 1 }, f.pw, f.ph)
+    if Native.surface_status(f.last) != 0 { return false }
+    let cr = Native.context(f.last)
+    Native.source(cr, f.surface, 0.0, 0.0)
+    Native.operator(cr, 1)
+    Native.paint(cr)
+    let ok = Native.status(cr) == 0
+    Native.destroy(cr)
+    ok
+}
+
+// Cairo ARGB32 is premultiplied; dropping alpha composites over black.
+priv fn pack_rgb(mut f: Frame) needs { Native, std.Unsafe } {
+    let src = Native.data(f.surface)
+    let stride = Native.stride(f.surface).to_u64() / 4
+    let i = f.header
+    for y in 0..f.ph.to_u64() {
+        for x in 0..f.pw.to_u64() {
+            let p = src.read_at(y * stride + x)
+            f.rgb[i] = ((p >> 16) & 255).to_u8()
+            f.rgb[i + 1] = ((p >> 8) & 255).to_u8()
+            f.rgb[i + 2] = (p & 255).to_u8()
+            i += 3
+        }
+    }
+}

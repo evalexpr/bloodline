@@ -22,7 +22,7 @@ runs:
       run: |
         set -euo pipefail
         sudo apt-get update -qq
-        sudo apt-get install -y clang pkg-config libsdl2-dev libcairo2-dev libfreetype6-dev libjpeg-dev
+        sudo apt-get install -y clang pkg-config libsdl2-dev libcairo2-dev libfreetype6-dev libturbojpeg0-dev
         build_dir=$(mktemp -d "$RUNNER_TEMP/bloodline.XXXXXXXX")
         cd "$build_dir"
         curl -fsSL https://github.com/anomalyco/blood/releases/download/v0.0.19/blood-0.0.19-linux-x86_64.tar.gz -o blood.tar.gz

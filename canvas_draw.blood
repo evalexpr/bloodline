@@ -1,0 +1,229 @@
+namespace bloodline
+
+priv fn visible(f: Frame, x0: f64, y0: f64, x1: f64, y1: f64) -> bool {
+    x1 >= 0.0 && y1 >= 0.0 && x0 <= f.w.to_f64() && y0 <= f.h.to_f64()
+}
+
+priv fn finite_pair(a: f64, b: f64) -> bool {
+    std.f64.is_finite(a) && std.f64.is_finite(b)
+}
+
+priv fn canvas_colour(cr: u64, rgb: u32, alpha: f64) needs { Native } {
+    Native.rgba(cr, ((rgb >> 16) & 255).to_f64() / 255.0, ((rgb >> 8) & 255).to_f64() / 255.0,
+        (rgb & 255).to_f64() / 255.0, std.num.clamp(alpha, 0.0, 1.0))
+}
+
+priv fn canvas_begin(mut f: Frame, colour: u32, alpha: f64) needs { Native } {
+    if f.cr == 0 { return }
+    Native.reset_clip(f.cr)
+    Native.identity(f.cr)
+    Native.operator(f.cr, 1)
+    canvas_colour(f.cr, colour, if std.f64.is_finite(alpha) { alpha } else { 1.0 })
+    Native.paint(f.cr)
+    Native.operator(f.cr, 2)
+    f.transparent = alpha < 1.0
+}
+
+priv fn canvas_rect(f: Frame, x: f64, y: f64, w: f64, h: f64, colour: u32, alpha: f64) needs { Native } {
+    if f.cr == 0 || !(alpha > 0.0) || w == 0.0 || h == 0.0 || !finite_pair(x, y) || !finite_pair(w, h) { return }
+    let x0 = std.num.max(-1.0, std.num.min(x, x + w))
+    let y0 = std.num.max(-1.0, std.num.min(y, y + h))
+    let x1 = std.num.min(f.w.to_f64() + 1.0, std.num.max(x, x + w))
+    let y1 = std.num.min(f.h.to_f64() + 1.0, std.num.max(y, y + h))
+    if !visible(f, x0, y0, x1, y1) { return }
+    Native.path(f.cr)
+    Native.rect(f.cr, x0, y0, x1 - x0, y1 - y0)
+    canvas_colour(f.cr, colour, alpha)
+    Native.fill(f.cr)
+}
+
+// Direct drawing uses only the flushed ARGB32 surface, never a cached pointer.
+// Clip both axes in device pixels before forming any pointer offsets.
+@derive(Copy)
+priv struct Pen {
+    pixels: std.ffi.MutPtr<u32>
+    stride: u64
+    width: u64
+    height: u64
+    r: u32
+    g: u32
+    b: u32
+    alpha: f64
+}
+
+priv fn pen_for(f: Frame, rgb: u32, alpha: f64) -> Pen needs { Native } {
+    Native.flush(f.surface)
+    Pen {
+        pixels: Native.data(f.surface), stride: Native.stride(f.surface).to_u64() / 4,
+        width: f.pw.to_u64(), height: f.ph.to_u64(),
+        r: (rgb >> 16) & 255, g: (rgb >> 8) & 255, b: rgb & 255,
+        alpha: 255.0 * std.num.min(1.0, alpha)
+    }
+}
+
+@inline
+priv fn div255(x: u32) -> u32 {
+    let v = x + 128
+    (v + (v >> 8)) >> 8
+}
+
+@inline
+priv fn plot(p: Pen, x: u64, y: u64, coverage: f64) needs { std.Unsafe } {
+    let sa = (coverage * p.alpha + 0.5).to_u32()
+    if sa == 0 || x >= p.width || y >= p.height { return }
+    let i = y * p.stride + x
+    let v = p.pixels.read_at(i)
+    let keep = 255u32 - sa
+    let a = sa + div255((v >> 24) * keep)
+    let r = div255(p.r * sa) + div255(((v >> 16) & 255) * keep)
+    let g = div255(p.g * sa) + div255(((v >> 8) & 255) * keep)
+    let b = div255(p.b * sa) + div255((v & 255) * keep)
+    p.pixels.write_at(i, (a << 24) | (r << 16) | (g << 8) | b)
+}
+
+// Four by four subpixel sampling on boundaries only.
+priv fn coverage16(x: f64, y: f64, dx: f64, dy: f64, len2: f64, r: f64) -> f64 {
+    let hits: f64 = 0.0
+    for i in 0..4 {
+        for j in 0..4 {
+            let px = x + (i.to_f64() - 1.5) * 0.25
+            let py = y + (j.to_f64() - 1.5) * 0.25
+            let t = if len2 > 0.0 { std.num.clamp((px * dx + py * dy) / len2, 0.0, 1.0) } else { 0.0 }
+            px -= t * dx
+            py -= t * dy
+            if px * px + py * py <= r * r { hits += 1.0 }
+        }
+    }
+    hits / 16.0
+}
+
+priv fn canvas_dot(f: Frame, x: f64, y: f64, radius: f64, colour: u32, alpha: f64) needs { Native, Math, std.Unsafe } {
+    if f.cr == 0 || !(alpha > 0.0 && radius > 0.0 && radius <= 16384.0) || !finite_pair(x, y) { return }
+    if !visible(f, x - radius, y - radius, x + radius, y + radius) { return }
+    let r = radius * f.sx
+    if r > 24.0 {
+        Native.path(f.cr)
+        Native.arc(f.cr, x, y, radius, 0.0, 6.283185307179586)
+        canvas_colour(f.cr, colour, alpha)
+        Native.fill(f.cr)
+        return
+    }
+    let p = pen_for(f, colour, alpha)
+    let cx = x * f.sx
+    let cy = y * f.sy
+    if !f.multi && r < 0.5 { p.alpha *= r * r * 4.0; r = 0.5 }
+    let edge = if f.multi { 0.54 } else { 0.5 }
+    let reach = r + edge
+    let inside = if r > edge { (r - edge) * (r - edge) } else { -1.0 }
+    let y0 = std.num.max(0.0, Math.floor(cy - reach)).to_u64()
+    let y1 = std.num.clamp(1.0 - Math.floor(-cy - reach), 0.0, f.ph.to_f64()).to_u64()
+    for j in y0..y1 {
+        let fy = j.to_f64() + 0.5 - cy
+        let span2 = reach * reach - fy * fy
+        if span2 <= 0.0 { continue }
+        let span = Math.sqrt(span2)
+        let x0 = std.num.max(0.0, -Math.floor(span + 0.5 - cx)).to_u64()
+        let x1 = std.num.clamp(Math.floor(cx + span + 0.5), 0.0, f.pw.to_f64()).to_u64()
+        for i in x0..x1 {
+            let fx = i.to_f64() + 0.5 - cx
+            let d2 = fx * fx + fy * fy
+            let coverage = if d2 <= inside { 1.0 } else if f.multi { coverage16(fx, fy, 0.0, 0.0, 0.0, r) }
+                else { std.num.clamp(reach - Math.sqrt(d2), 0.0, 1.0) }
+            plot(p, i, j, coverage)
+        }
+    }
+    Native.dirty(f.surface)
+}
+
+priv fn canvas_line(f: Frame, x: f64, y: f64, x2: f64, y2: f64, width: f64, colour: u32, alpha: f64) needs { Native, Math, std.Unsafe } {
+    if f.cr == 0 || !(alpha > 0.0 && width > 0.0 && width <= 4096.0) || !finite_pair(x, y) || !finite_pair(x2, y2) { return }
+    // Liang–Barsky clipping keeps long off-screen branches in Cairo's range.
+    let dx = x2 - x
+    let dy = y2 - y
+    if !finite_pair(dx, dy) { return }
+    let pad = width + 2.0
+    let p = [-dx, dx, -dy, dy]
+    let q = [x + pad, f.w.to_f64() + pad - x, y + pad, f.h.to_f64() + pad - y]
+    let lo = 0.0
+    let hi = 1.0
+    for i in 0..4 {
+        if p[i] == 0.0 {
+            if q[i] < 0.0 { return }
+        } else {
+            let t = q[i] / p[i]
+            if p[i] < 0.0 { lo = std.num.max(lo, t) } else { hi = std.num.min(hi, t) }
+            if lo > hi { return }
+        }
+    }
+    let ax = x + dx * lo
+    let ay = y + dy * lo
+    let bx = x + dx * hi
+    let by = y + dy * hi
+    let half = width * f.sx * 0.5
+    if half <= 4.0 {
+        let pen = pen_for(f, colour, alpha)
+        direct_line(move pen, f.multi, ax * f.sx, ay * f.sy, bx * f.sx, by * f.sy, half)
+        Native.dirty(f.surface)
+        return
+    }
+    Native.path(f.cr)
+    Native.move_to(f.cr, ax, ay)
+    Native.line_to(f.cr, bx, by)
+    Native.line_width(f.cr, width)
+    canvas_colour(f.cr, colour, alpha)
+    Native.stroke(f.cr)
+}
+
+// Iterate along the major axis and shade just the band around the segment.
+priv fn direct_line(move pen: Pen, multi: bool, x0: f64, y0: f64, x1: f64, y1: f64, radius: f64) needs { Math, std.Unsafe } {
+    let r = radius
+    if !multi && r < 0.5 { pen.alpha *= r * 2.0; r = 0.5 }
+    let edge = if multi { 0.54 } else { 0.5 }
+    let reach = r + edge
+    let dx = x1 - x0
+    let dy = y1 - y0
+    let len2 = dx * dx + dy * dy
+    let steep = dy * dy > dx * dx
+    let a0 = if steep { y0 } else { x0 }
+    let a1 = if steep { y1 } else { x1 }
+    let b0 = if steep { x0 } else { y0 }
+    let b1 = if steep { x1 } else { y1 }
+    if a0 > a1 {
+        let a = a0
+        let b = b0
+        a0 = a1
+        b0 = b1
+        a1 = a
+        b1 = b
+    }
+    let da = a1 - a0
+    let db = b1 - b0
+    let slope = if da > 0.0 { db / da } else { 0.0 }
+    let spread = reach * Math.sqrt(1.0 + slope * slope)
+    let inside = if r > edge { (r - edge) * (r - edge) } else { -1.0 }
+    let amax = if steep { pen.height } else { pen.width }
+    let bmax = if steep { pen.width } else { pen.height }
+    let start = std.num.max(0.0, Math.floor(a0 - reach)).to_u64()
+    let end = std.num.clamp(1.0 - Math.floor(-a1 - reach), 0.0, amax.to_f64()).to_u64()
+    for i in start..end {
+        let ac = i.to_f64() + 0.5
+        let t = if da > 0.0 { std.num.clamp((ac - a0) / da, 0.0, 1.0) } else { 0.0 }
+        let bc = b0 + t * db
+        let left = std.num.max(0.0, -Math.floor(spread + 0.5 - bc)).to_u64()
+        let right = std.num.clamp(Math.floor(bc + spread + 0.5), 0.0, bmax.to_f64()).to_u64()
+        for j in left..right {
+            let x = if steep { j } else { i }
+            let y = if steep { i } else { j }
+            let px = x.to_f64() + 0.5
+            let py = y.to_f64() + 0.5
+            let u = if len2 > 0.0 { std.num.clamp(((px - x0) * dx + (py - y0) * dy) / len2, 0.0, 1.0) } else { 0.0 }
+            let ex = px - (x0 + u * dx)
+            let ey = py - (y0 + u * dy)
+            let d2 = ex * ex + ey * ey
+            if d2 >= reach * reach { continue }
+            let coverage = if d2 <= inside { 1.0 } else if multi { coverage16(px - x0, py - y0, dx, dy, len2, r) }
+                else { std.num.min(1.0, reach - Math.sqrt(d2)) }
+            plot(pen, x, y, coverage)
+        }
+    }
+}

@@ -1,0 +1,153 @@
+namespace bloodline
+
+priv fn window_open(mut f: Frame, width: i32, height: i32, flags: i32, screen: i32, position: str, title: str) -> bool needs { Native, std.sys.Stdio } {
+    Native.ready()
+    let _ = Native.hint(c"SDL_VIDEO_MINIMIZE_ON_FOCUS_LOSS", c"0")
+    let _ = Native.hint(c"SDL_RENDER_SCALE_QUALITY", c"nearest")
+    if Native.init(0x20) != 0 { return false }
+    let displays = Native.displays()
+    if screen > displays { std.sys.Stdio.eprintln("bloodline: screen $screen not found ($displays available); using screen 1") }
+    let display = if screen > 0 && screen <= displays { screen - 1 } else { 0 }
+    let x = 0x2fff0000i32 | display
+    let y = x
+    if !position.is_empty() {
+        let .Some(p) = (try std.text.split_once(std.text.ascii_lower_str(position), "x")).ok() else { return false }
+        let a = std.num.parse_i64(p.before) ?? 100001
+        let b = std.num.parse_i64(p.after) ?? 100001
+        if a < -100000 || a > 100000 || b < -100000 || b > 100000 { return false }
+        x = a.to_i32()
+        y = b.to_i32()
+    }
+    let w = width
+    let h = height
+    if w <= 0 || h <= 0 {
+        let mode = [0u64; 3]
+        if (flags & 1) != 0 && Native.mode(display, mut mode) == 0 {
+            w = (mode[0] >> 32).to_i32()
+            h = (mode[1] & 0xffffffff).to_i32()
+        } else {
+            w = 1024
+            h = 768
+        }
+    }
+    let bits: u32 = 4 // SDL_WINDOW_SHOWN
+    if (flags & 1) != 0 { bits |= 0x1001 } // desktop fullscreen
+    if (flags & 2) != 0 { bits |= 16 }
+    if (flags & 4) != 0 { bits |= 8192 }
+    if (flags & 8) == 0 { bits |= 32 }
+    let name = terminated(if title.is_empty() { "Bloodline" } else { title })
+    f.window = Native.window(name, x, y, w, h, bits)
+    if f.window == 0 { return false }
+    f.renderer = Native.renderer(f.window, -1, if (flags & 16) == 0 { 6 } else { 2 })
+    if f.renderer == 0 { f.renderer = Native.renderer(f.window, -1, 1) }
+    if f.renderer == 0 { return false }
+    Native.stop_text()
+    if !window_sync(mut f) { return false }
+    f.resized = f.w != w || f.h != h
+    true
+}
+
+priv fn window_texture(mut f: Frame) -> bool needs { Native } {
+    if f.texture != 0 { Native.close_texture(f.texture) }
+    // SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING
+    f.texture = Native.texture(f.renderer, 0x16362004, 1, f.pw, f.ph)
+    f.texture != 0
+}
+
+priv fn window_sync(mut f: Frame) -> bool needs { Native } {
+    let w = 0i32
+    let h = 0i32
+    let pw = 0i32
+    let ph = 0i32
+    Native.size(f.window, mut w, mut h)
+    if Native.pixels(f.renderer, mut pw, mut ph) != 0 { pw = w; ph = h }
+    w = std.num.max(1, w)
+    h = std.num.max(1, h)
+    pw = std.num.max(1, pw)
+    ph = std.num.max(1, ph)
+    if w == f.w && h == f.h && pw == f.pw && ph == f.ph && f.texture != 0 { return true }
+    if w != f.w || h != f.h { f.resized = true }
+    canvas_surface(mut f, pw, ph, w, h) && window_texture(mut f)
+}
+
+priv fn window_present(mut f: Frame) -> bool needs { Native } {
+    if Native.update(f.texture, 0, Native.data(f.surface), Native.stride(f.surface)) != 0 ||
+        Native.clear(f.renderer) != 0 || Native.copy(f.renderer, f.texture, 0, 0) != 0 { return false }
+    Native.show(f.renderer)
+    window_sync(mut f)
+}
+
+priv fn window_key(key: i32, mods: i32) -> i32 {
+    if (key == 13 || key == 1073741912) && (mods & 0x300) != 0 { return 1002 }
+    match key {
+        1073741893 => 1001, // F12
+        1073741911 => 1003, // keypad +
+        1073741910 => 1004, // keypad -
+        1073741904 => 1005, // left
+        1073741903 => 1006, // right
+        1073741912 => 13,
+        _ => if key >= 65 && key <= 90 { key + 32 } else if key > 0 && key < 128 { key } else { 0 },
+    }
+}
+
+priv fn canvas_poll(mut c: CanvasState, mut data: [i32]) -> i32 needs { Native, std.sys.Signals } {
+    if !c.frame.active { return 0 }
+    if c.signals is .Some(watcher) {
+        let signal = std.sys.Signals.try_recv(watcher) ?? .None
+        if signal.is_some() { return 1 }
+    }
+    if c.frame.window == 0 || data.len < 3 { return 0 }
+    window_event(mut c.frame, mut data)
+}
+
+priv fn window_event(mut f: Frame, mut data: [i32]) -> i32 needs { Native } {
+    let e = Event {}
+    loop {
+        if f.resized {
+            f.resized = false
+            data[0] = f.w
+            data[1] = f.h
+            return 7
+        }
+        // Events can arrive after SDL's poll sentinel.
+        if Native.poll(mut e) == 0 && Native.peep(mut e, 1, 2, 0, 65535) <= 0 { return 0 }
+        match e.kind {
+            0x100 => return 1,
+            0x200 => {
+                if (e.subtype & 255) == 6 && !window_sync(mut f) { f.failed = true; return 1 }
+            },
+            0x300 => {
+                let key = window_key(e.x, e.y)
+                if key != 0 { data[0] = key; return 2 }
+            },
+            0x400 => {
+                data[0] = e.x
+                data[1] = e.y
+                data[2] = if (e.state & 1) != 0 { 1 } else if (e.state & 2) != 0 { 2 } else if (e.state & 4) != 0 { 3 } else { 0 }
+                if data.len > 3 { data[3] = e.dx }
+                // Motion yrel shares its signed 32-bit slot with wheel preciseY.
+                if data.len > 4 {
+                    let bits = e.precise_y.to_bits()
+                    data[4] = if bits < 0x80000000 { bits.to_i32() } else { -1 - (0xffffffff - bits).to_i32() }
+                }
+                return 3
+            },
+            0x401 | 0x402 => {
+                let button = (e.state & 255).to_i32()
+                if button < 1 || button > 3 { continue }
+                data[0] = e.x
+                data[1] = e.y
+                data[2] = button
+                return if e.kind == 0x401 { 4 } else { 5 }
+            },
+            0x403 => {
+                f.wheel += if e.precise_y == 0.0 { e.x.to_f32() } else { e.precise_y }
+                let ticks = f.wheel.to_i32()
+                f.wheel -= ticks.to_f32()
+                if ticks != 0 { data[0] = ticks; return 6 }
+            },
+            0x2000 | 0x2001 => if !window_texture(mut f) { f.failed = true; return 1 },
+            _ => {},
+        }
+    }
+}

@@ -1,0 +1,104 @@
+namespace bloodline
+
+// Cairo keeps scaled fonts in a cache beyond the life of a drawing context.
+// Attach the two FreeType handles to the font and release them on its last ref.
+@c_fn("bl_drop_face")
+pub fn bl_drop_face(addr: u64) {
+    provide { Native, std.Unsafe } {
+        let slot = std.ffi.MutPtr.from_raw<u64>(addr)
+        let _ = Native.release_face(slot.read_at(1))
+        let _ = Native.release_font(slot.read_at(0))
+        Native.free(addr)
+    }
+}
+
+priv fn canvas_font(path: str) -> u64 needs { Native, std.Unsafe } {
+    let lib = 0u64
+    let face = 0u64
+    if Native.font_init(mut lib) != 0 { return 0 }
+    if !path.is_empty() {
+        if Native.face(lib, terminated(path), 0, mut face) != 0 {
+            let _ = Native.release_font(lib)
+            return 0
+        }
+    } else {
+        for p in ["/opt/homebrew/share/gource/fonts/FreeSans.ttf", "/usr/local/share/gource/fonts/FreeSans.ttf",
+                  "/usr/share/gource/fonts/FreeSans.ttf", "/usr/share/fonts/truetype/freefont/FreeSans.ttf",
+                  "/usr/share/fonts/gnu-free/FreeSans.otf", "/usr/share/fonts/gnu-free/FreeSans.ttf",
+                  "/System/Library/Fonts/Helvetica.ttc", "/System/Library/Fonts/Supplemental/Arial.ttf",
+                  "/Library/Fonts/Arial.ttf", "/usr/share/fonts/TTF/DejaVuSans.ttf",
+                  "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", "/usr/share/fonts/dejavu/DejaVuSans.ttf",
+                  "/usr/share/fonts/liberation/LiberationSans-Regular.ttf", "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf"] {
+            if Native.face(lib, terminated(p), 0, mut face) == 0 { break }
+            face = 0
+        }
+    }
+    if face == 0 {
+        let _ = Native.release_font(lib)
+        return Native.default_font(c"sans-serif", 0, 0)
+    }
+    let font = Native.font(face, 0)
+    let addr = Native.alloc(2, 8)
+    if addr != 0 {
+        let slot = std.ffi.MutPtr.from_raw<u64>(addr)
+        slot.write_at(0, lib)
+        slot.write_at(1, face)
+        if Native.font_status(font) == 0 && Native.bind_font(font, addr, addr, Native.drop_face()) == 0 { return font }
+        Native.free(addr)
+    }
+    Native.destroy_font(font)
+    let _ = Native.release_face(face)
+    let _ = Native.release_font(lib)
+    0
+}
+
+@repr(C)
+@derive(Copy)
+priv struct Glyph {
+    index: u64
+    x: f64
+    y: f64
+}
+
+priv fn canvas_text(f: Frame, x: f64, y: f64, size: f64, colour: u32, alpha: f64, align: i32, text: [u8]) needs { Native, std.Unsafe } {
+    if f.cr == 0 || text.len == 0 || !(alpha > 0.0 && size > 0.0 && size <= 4096.0) || !finite_pair(x, y) { return }
+    if y - 2.0 * size > f.h.to_f64() || y + size < 0.0 { return }
+    // Invalid UTF-8 would poison the Cairo context for the rest of the frame.
+    let bytes = terminated(std.text.from_utf8_lossy(text))
+    for i in 0..bytes.len() - 1 {
+        if bytes[i] < 32 || bytes[i] == 127 { bytes[i] = 32 }
+    }
+    Native.font_size(f.cr, size)
+    // Lay out once at the origin. Translating the shaped glyphs preserves
+    // subpixel positions that Cairo would round when moving the current point.
+    let font = Native.scaled_font(f.cr)
+    let addr = 0u64
+    let count = 0i32
+    let status = Native.glyphs(font, 0.0, 0.0, bytes, -1, mut addr, mut count, 0, 0, 0)
+    if addr == 0 { return }
+    defer Native.free_glyphs(addr)
+    if status != 0 || count <= 0 { return }
+    let ext = [0.0f64; 6]
+    Native.extents(font, addr, count, mut ext)
+    let left = x - if align == 1 { ext[4] / 2.0 } else if align == 2 { ext[4] } else { 0.0 }
+    if !visible(f, left + ext[0], y + ext[1], left + ext[0] + ext[2], y + ext[1] + ext[3]) { return }
+    let glyphs = std.ffi.MutPtr.from_raw<Glyph>(addr)
+    for i in 0..count.to_u64() {
+        let glyph = glyphs.read_at(i)
+        glyph.x += left
+        glyph.y += y
+        glyphs.write_at(i, glyph)
+    }
+    canvas_colour(f.cr, colour, alpha)
+    Native.show_glyphs(f.cr, addr, count)
+}
+
+priv fn canvas_date(f: Frame, x: f64, y: f64, size: f64, colour: u32, timestamp: i64, format: str) needs { Native, std.Unsafe } {
+    if f.cr == 0 || format.is_empty() || format.contains("\0") { return }
+    let t = timestamp
+    let tm = [0u64; 16]
+    let out = [0u8; 1024]
+    if Native.local_time(mut t, mut tm) == 0 { return }
+    let n = Native.date(mut out, 1024, terminated(format), tm)
+    if n > 0 { canvas_text(f, x, y, size, colour, 1.0, 0, out[0..n]) }
+}

@@ -1,6 +1,6 @@
 namespace bloodline
 
-// One root drives the process-wide canvas through each headless sink in turn.
+// One provider drives each headless sink in turn.
 
 @derive(Copy)
 priv struct CanvasInk {
@@ -60,7 +60,7 @@ priv fn canvas_tiny_jpeg() -> Vec<u8> {
 }
 
 test "canvas draws, encodes and fails loudly through every headless sink" {
-    provide { std.sys.Host, Canvas } {
+    provide { std.sys.Host, std.Unsafe, Native, Math } { provide { LiveCanvas } {
         let tmp = std.test.TempDir.with_prefix("bloodline-canvas")?
         defer std.test.TempDir.close_quiet(move tmp)
         let data = [0i32; 5]
@@ -80,6 +80,8 @@ test "canvas draws, encodes and fails loudly through every headless sink" {
         assert Canvas.open(64, 48, 0, 0, "", "", "", ppm, 60) == 0
         assert Canvas.poll(mut data) == 0
         Canvas.begin(0x102030, 1.0)
+        Canvas.line(std.f64.NAN, 0.0, 5.0, 5.0, 2.0, 0xff0000, 1.0)
+        Canvas.dot(2.0, 2.0, std.f64.INFINITY, 0xff0000, 1.0)
         Canvas.rect(8.0, 8.0, 16.0, 16.0, 0xff0000, 1.0)
         Canvas.dot(48.0, 24.0, 6.0, 0x00ff00, 1.0)
         let broken: Vec<u8> = [255, 65, 0xc3]
@@ -173,6 +175,8 @@ test "canvas draws, encodes and fails loudly through every headless sink" {
         // Images: natural size, scaling, tint, JPEG, transparency, and missing files.
         let jpeg = tmp.join("tiny.jpg")?
         std.sys.Fs.write(jpeg, canvas_tiny_jpeg())?
+        let corrupt = tmp.join("truncated.jpg")?
+        std.sys.Fs.write(corrupt, [255, 216, 255, 224])?
         let pics = tmp.join("images.ppm")?
         assert Canvas.open(64, 48, 0, 0, "", "", "", pics, 60) == 1
         Canvas.begin(0, 1.0)
@@ -180,6 +184,7 @@ test "canvas draws, encodes and fails loudly through every headless sink" {
         assert Canvas.image(white, 20.0, 0.0, 8.0, 8.0, 0xff8000, 1.0) == 1
         assert Canvas.image(white, 30.0, 0.0, 4.0, 0.0, 0xffffff, 1.0) == 1
         assert Canvas.image(jpeg, 40.0, 0.0, 16.0, 16.0, 0xffffff, 1.0) == 1
+        assert Canvas.image(corrupt, 0.0, 0.0, 16.0, 16.0, 0xffffff, 1.0) == 0
         assert Canvas.image(clear, 0.0, 20.0, 16.0, 16.0, 0xffffff, 1.0) == 1
         assert Canvas.image(white, 20.0, 20.0, 8.0, 8.0, 0xffffff, 0.5) == 1
         assert Canvas.image(tmp.join("missing.png")?, 0.0, 0.0, 4.0, 4.0, 0xffffff, 1.0) == 0
@@ -223,5 +228,5 @@ test "canvas draws, encodes and fails loudly through every headless sink" {
         assert !(delivered && finished)
         assert Canvas.close() == 1
 
-    }
+    } }
 }

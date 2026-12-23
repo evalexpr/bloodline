@@ -1,0 +1,133 @@
+namespace bloodline
+
+// SDL2's public event union on our supported 64-bit little-endian targets.
+// The same words represent key, window, button and motion event fields.
+@repr(C)
+@derive(Copy)
+priv struct Event {
+    kind: u32 = 0
+    timestamp: u32 = 0
+    window: u32 = 0
+    subtype: u32 = 0
+    state: u32 = 0
+    x: i32 = 0
+    y: i32 = 0
+    dx: i32 = 0
+    precise_y: f32 = 0.0
+    pad: i32 = 0
+    reserved: [u64; 2] = [0; 2]
+}
+
+// Opaque handles cross the 64-bit ABI as words. Pixel pointers additionally
+// carry their element type. Only the canvas layer has access to these calls.
+priv extern service Native {
+    fn ready() = "SDL_SetMainReady"
+    fn hint(key: std.ffi.CStr, value: std.ffi.CStr) -> i32 = "SDL_SetHint"
+    fn init(flags: u32) -> i32 = "SDL_InitSubSystem"
+    fn quit() = "SDL_Quit"
+    fn displays() -> i32 = "SDL_GetNumVideoDisplays"
+    fn mode(index: i32, @ptr mut info: [u64]) -> i32 = "SDL_GetDesktopDisplayMode"
+    fn window(@ptr title: [u8], x: i32, y: i32, w: i32, h: i32, flags: u32) -> u64 = "SDL_CreateWindow"
+    fn close_window(window: u64) = "SDL_DestroyWindow"
+    fn size(window: u64, mut w: i32, mut h: i32) = "SDL_GetWindowSize"
+    fn flags(window: u64) -> u32 = "SDL_GetWindowFlags"
+    fn fullscreen(window: u64, flags: u32) -> i32 = "SDL_SetWindowFullscreen"
+    fn renderer(window: u64, index: i32, flags: u32) -> u64 = "SDL_CreateRenderer"
+    fn close_renderer(renderer: u64) = "SDL_DestroyRenderer"
+    fn pixels(renderer: u64, mut w: i32, mut h: i32) -> i32 = "SDL_GetRendererOutputSize"
+    fn texture(renderer: u64, format: u32, access: i32, w: i32, h: i32) -> u64 = "SDL_CreateTexture"
+    fn close_texture(texture: u64) = "SDL_DestroyTexture"
+    fn update(texture: u64, rect: u64, data: std.ffi.MutPtr<u32>, pitch: i32) -> i32 = "SDL_UpdateTexture"
+    fn clear(renderer: u64) -> i32 = "SDL_RenderClear"
+    fn copy(renderer: u64, texture: u64, src: u64, dst: u64) -> i32 = "SDL_RenderCopy"
+    fn show(renderer: u64) = "SDL_RenderPresent"
+    fn stop_text() = "SDL_StopTextInput"
+    fn poll(mut e: Event) -> i32 = "SDL_PollEvent"
+    fn peep(mut e: Event, n: i32, action: i32, lo: u32, hi: u32) -> i32 = "SDL_PeepEvents"
+    fn cursor(visible: i32) -> i32 = "SDL_ShowCursor"
+    fn ticks() -> u64 = "SDL_GetPerformanceCounter"
+    fn frequency() -> u64 = "SDL_GetPerformanceFrequency"
+
+    fn surface(format: i32, w: i32, h: i32) -> u64 = "cairo_image_surface_create"
+    fn destroy_surface(s: u64) = "cairo_surface_destroy"
+    fn surface_status(s: u64) -> i32 = "cairo_surface_status"
+    fn device_scale(s: u64, x: f64, y: f64) = "cairo_surface_set_device_scale"
+    fn flush(s: u64) = "cairo_surface_flush"
+    fn dirty(s: u64) = "cairo_surface_mark_dirty"
+    fn width(s: u64) -> i32 = "cairo_image_surface_get_width"
+    fn height(s: u64) -> i32 = "cairo_image_surface_get_height"
+    fn stride(s: u64) -> i32 = "cairo_image_surface_get_stride"
+    fn data(s: u64) -> std.ffi.MutPtr<u32> = "cairo_image_surface_get_data"
+    fn context(s: u64) -> u64 = "cairo_create"
+    fn destroy(cr: u64) = "cairo_destroy"
+    fn status(cr: u64) -> i32 = "cairo_status"
+    fn save(cr: u64) = "cairo_save"
+    fn restore(cr: u64) = "cairo_restore"
+    fn identity(cr: u64) = "cairo_identity_matrix"
+    fn translate(cr: u64, x: f64, y: f64) = "cairo_translate"
+    fn scale(cr: u64, x: f64, y: f64) = "cairo_scale"
+    fn operator(cr: u64, op: i32) = "cairo_set_operator"
+    fn rgba(cr: u64, r: f64, g: f64, b: f64, a: f64) = "cairo_set_source_rgba"
+    fn source(cr: u64, s: u64, x: f64, y: f64) = "cairo_set_source_surface"
+    fn pattern(cr: u64) -> u64 = "cairo_get_source"
+    fn filter(p: u64, mode: i32) = "cairo_pattern_set_filter"
+    fn extend(p: u64, mode: i32) = "cairo_pattern_set_extend"
+    fn mask(cr: u64, s: u64, x: f64, y: f64) = "cairo_mask_surface"
+    fn surface_pattern(s: u64) -> u64 = "cairo_pattern_create_for_surface"
+    fn mask_pattern(cr: u64, pattern: u64) = "cairo_mask"
+    fn destroy_pattern(pattern: u64) = "cairo_pattern_destroy"
+    fn paint(cr: u64) = "cairo_paint"
+    fn alpha(cr: u64, a: f64) = "cairo_paint_with_alpha"
+    fn rect(cr: u64, x: f64, y: f64, w: f64, h: f64) = "cairo_rectangle"
+    fn clip(cr: u64) = "cairo_clip"
+    fn reset_clip(cr: u64) = "cairo_reset_clip"
+    fn path(cr: u64) = "cairo_new_path"
+    fn move_to(cr: u64, x: f64, y: f64) = "cairo_move_to"
+    fn line_to(cr: u64, x: f64, y: f64) = "cairo_line_to"
+    fn arc(cr: u64, x: f64, y: f64, radius: f64, a: f64, b: f64) = "cairo_arc"
+    fn line_width(cr: u64, width: f64) = "cairo_set_line_width"
+    fn cap(cr: u64, mode: i32) = "cairo_set_line_cap"
+    fn antialias(cr: u64, mode: i32) = "cairo_set_antialias"
+    fn stroke(cr: u64) = "cairo_stroke"
+    fn fill(cr: u64) = "cairo_fill"
+
+    fn font_init(mut lib: u64) -> i32 = "FT_Init_FreeType"
+    fn face(lib: u64, @ptr path: [u8], index: i64, mut face: u64) -> i32 = "FT_New_Face"
+    fn release_face(face: u64) -> i32 = "FT_Done_Face"
+    fn release_font(lib: u64) -> i32 = "FT_Done_FreeType"
+    fn font(face: u64, flags: i32) -> u64 = "cairo_ft_font_face_create_for_ft_face"
+    fn default_font(name: std.ffi.CStr, slant: i32, weight: i32) -> u64 = "cairo_toy_font_face_create"
+    fn font_status(font: u64) -> i32 = "cairo_font_face_status"
+    fn destroy_font(font: u64) = "cairo_font_face_destroy"
+    fn bind_font(font: u64, key: u64, data: u64, drop: std.ffi.CFn<fn(u64)>) -> i32 = "cairo_font_face_set_user_data"
+    @c_symbol("bl_drop_face")
+    fn drop_face() -> std.ffi.CFn<fn(u64)>
+    fn alloc(n: u64, size: u64) -> u64 = "calloc"
+    fn free(p: u64) = "free"
+    fn options() -> u64 = "cairo_font_options_create"
+    fn font_aa(opts: u64, mode: i32) = "cairo_font_options_set_antialias"
+    fn hint_style(opts: u64, mode: i32) = "cairo_font_options_set_hint_style"
+    fn hint_metrics(opts: u64, mode: i32) = "cairo_font_options_set_hint_metrics"
+    fn set_options(cr: u64, opts: u64) = "cairo_set_font_options"
+    fn destroy_options(opts: u64) = "cairo_font_options_destroy"
+    fn set_face(cr: u64, font: u64) = "cairo_set_font_face"
+    fn font_size(cr: u64, size: f64) = "cairo_set_font_size"
+    fn scaled_font(cr: u64) -> u64 = "cairo_get_scaled_font"
+    fn glyphs(font: u64, x: f64, y: f64, @ptr text: [u8], len: i32, mut glyphs: u64, mut count: i32, clusters: u64, n: u64, flags: u64) -> i32 = "cairo_scaled_font_text_to_glyphs"
+    fn extents(font: u64, glyphs: u64, count: i32, @ptr mut ext: [f64]) = "cairo_scaled_font_glyph_extents"
+    fn show_glyphs(cr: u64, glyphs: u64, count: i32) = "cairo_show_glyphs"
+    fn free_glyphs(glyphs: u64) = "cairo_glyph_free"
+    fn local_time(mut t: i64, @ptr mut tm: [u64]) -> u64 = "localtime_r"
+    fn date(@ptr mut out: [u8], len: u64, @ptr fmt: [u8], @ptr tm: [u64]) -> u64 = "strftime"
+
+    fn png(@ptr path: [u8]) -> u64 = "cairo_image_surface_create_from_png"
+    fn write_png(s: u64, write: std.ffi.CFn<fn(u64, u64, u32) -> i32>, fd: u64) -> i32 = "cairo_surface_write_to_png_stream"
+    @c_symbol("bl_png_write")
+    fn writer() -> std.ffi.CFn<fn(u64, u64, u32) -> i32>
+    fn write(fd: i32, addr: u64, size: u64) -> i64 fails { std.os.Errno } = "write"
+    fn isatty(fd: i32) -> i32 = "isatty"
+    fn jpeg_init() -> u64 = "tjInitDecompress"
+    fn jpeg_info(handle: u64, bytes: [u8], mut w: i32, mut h: i32, mut sub: i32, mut space: i32) -> i32 = "tjDecompressHeader3"
+    fn jpeg_read(handle: u64, bytes: [u8], dst: std.ffi.MutPtr<u32>, width: i32, pitch: i32, height: i32, format: i32, flags: i32) -> i32 = "tjDecompress2"
+    fn jpeg_close(handle: u64) -> i32 = "tjDestroy"
+}

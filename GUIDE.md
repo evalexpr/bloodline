@@ -15,7 +15,7 @@ brew install pkgconf sdl2-compat cairo freetype jpeg-turbo ffmpeg
 On Ubuntu 24.04 with an x86-64-v3 CPU:
 
 ```sh
-sudo apt-get install clang make pkg-config libsdl2-dev libcairo2-dev libfreetype6-dev libjpeg-dev fonts-dejavu-core ffmpeg
+sudo apt-get install clang make pkg-config libsdl2-dev libcairo2-dev libfreetype6-dev libturbojpeg0-dev fonts-dejavu-core ffmpeg
 ```
 
 Build the executable and replay the current repository. MP4 export and the test suite need FFmpeg.
@@ -122,7 +122,7 @@ Direct comparisons cover Git, Mercurial, Bazaar, Subversion, cvs2cl and custom l
 
 ## Implementation and credits
 
-Blood handles the CLI, history, simulation, camera, drawing decisions and SVG export. [canvas.c](canvas.c) handles native windows, raster drawing, fonts, images and video output.
+Bloodline’s application code and window tests are written in Blood. The [canvas](canvas.blood) uses [direct bindings](native.blood) to SDL2 for windows and input, Cairo for drawing and PNGs, FreeType for fonts, and TurboJPEG for JPEGs. MP4 export streams RGB frames to FFmpeg.
 
 [GPL-3.0-or-later](LICENSE). Andrew Caudwell created Gource. The survival report draws on [Git of Theseus](https://github.com/erikbern/git-of-theseus).
 

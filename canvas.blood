@@ -1,20 +1,230 @@
 namespace bloodline
 
-pub extern service Canvas {
-    fn open(width: i32, height: i32, flags: i32, screen: i32, position: [u8], title: [u8], font: [u8], output: [u8], fps: i32) -> i32 = "bl_open"
-    fn poll(mut data: [i32]) -> i32 = "bl_poll"
-    fn now() -> f64 = "bl_now"
-    fn cursor(visible: i32) = "bl_cursor"
-    fn fullscreen() = "bl_fullscreen"
-    fn begin(colour: u32, alpha: f64) = "bl_begin"
-    fn line(x: f64, y: f64, x2: f64, y2: f64, width: f64, colour: u32, alpha: f64) = "bl_line"
-    fn dot(x: f64, y: f64, radius: f64, colour: u32, alpha: f64) = "bl_dot"
-    fn glow(x: f64, y: f64, radius: f64, colour: u32, alpha: f64) = "bl_glow"
-    fn rect(x: f64, y: f64, w: f64, h: f64, colour: u32, alpha: f64) = "bl_rect"
-    fn text(x: f64, y: f64, size: f64, colour: u32, alpha: f64, align: i32, text: [u8]) = "bl_text"
-    fn date(x: f64, y: f64, size: f64, colour: u32, timestamp: i64, format: [u8]) = "bl_date"
-    fn image(path: [u8], x: f64, y: f64, w: f64, h: f64, tint: u32, alpha: f64) -> i32 = "bl_image"
-    fn shot() -> i32 = "bl_shot"
-    fn present() -> i32 = "bl_present"
-    fn close() -> i32 = "bl_close"
+pub service Canvas {
+    fn open(width: i32, height: i32, flags: i32, screen: i32, position: str, title: str, font: str, output: str, fps: i32) -> i32
+    fn poll(mut data: [i32]) -> i32
+    fn now() -> f64
+    fn cursor(visible: i32)
+    fn fullscreen()
+    fn begin(colour: u32, alpha: f64)
+    fn line(x: f64, y: f64, x2: f64, y2: f64, width: f64, colour: u32, alpha: f64)
+    fn dot(x: f64, y: f64, radius: f64, colour: u32, alpha: f64)
+    fn glow(x: f64, y: f64, radius: f64, colour: u32, alpha: f64)
+    fn rect(x: f64, y: f64, w: f64, h: f64, colour: u32, alpha: f64)
+    fn text(x: f64, y: f64, size: f64, colour: u32, alpha: f64, align: i32, text: [u8])
+    fn date(x: f64, y: f64, size: f64, colour: u32, timestamp: i64, format: str)
+    fn image(path: str, x: f64, y: f64, w: f64, h: f64, tint: u32, alpha: f64) -> i32
+    fn shot(directory: str) -> i32
+    fn present() -> i32
+    fn close() -> i32
+    priv fn window() -> u64
+}
+
+@derive(Copy)
+priv enum Sink { Window, Ppm, Png, Video }
+
+priv struct CanvasOptions {
+    position: str
+    title: str
+    font: str
+    output: str
+}
+
+priv struct Frame {
+    active: bool = false
+    failed: bool = false
+    sink: Sink = .Window
+    w: i32 = 0
+    h: i32 = 0
+    pw: i32 = 0
+    ph: i32 = 0
+    sx: f64 = 1.0
+    sy: f64 = 1.0
+    surface: u64 = 0
+    cr: u64 = 0
+    font: u64 = 0
+    multi: bool = false
+    transparent: bool = false
+    window: u64 = 0
+    renderer: u64 = 0
+    texture: u64 = 0
+    resized: bool = false
+    wheel: f32 = 0.0
+    images: Vec<Picture> = []
+    image_index: Map<str, u64> = Map.new()
+    glow: u64 = 0
+    masks: Vec<GlowMask> = []
+    number: u64 = 0
+    last: u64 = 0
+    rgb: Vec<u8> = []
+    header: u64 = 0
+}
+
+priv struct CanvasState {
+    frame: Frame = Frame {}
+    file: Option<std.os.Fd> = .None
+    video: Option<std.sys.IoChild> = .None
+    signals: Option<std.sys.SignalWatcher> = .None
+}
+
+// Each provider owns its window and caches. Cleanup also runs if a caller
+// returns early without explicitly closing the frame sink.
+priv layer LiveCanvas: Canvas needs { Native, Math, std.Unsafe, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Signals } {
+    let state: std.sync.Mutex<CanvasState> = std.sync.Mutex.new(CanvasState {})
+    defer canvas_dispose(move state)
+
+    fn open(width: i32, height: i32, flags: i32, screen: i32, position: str, title: str, font: str, output: str, fps: i32) -> i32 {
+        let opts = CanvasOptions { position: position.clone(), title: title.clone(), font: font.clone(), output: output.clone() }
+        state.with { mut c => canvas_open(mut c, width, height, flags, screen, opts, fps) }
+    }
+    fn window() -> u64 { state.with { mut c => c.frame.window } }
+    fn now() -> f64 { Native.ticks().to_f64() / Native.frequency().to_f64() }
+    fn poll(mut data: [i32]) -> i32 {
+        let (kind, payload) = state.with { mut c =>
+            let words = [0i32; 5]
+            let event = canvas_poll(mut c, mut words)
+            (event, words)
+        }
+        for i in 0..std.num.min(data.len, 5) { data[i] = payload[i] }
+        kind
+    }
+    fn cursor(visible: i32) {
+        state.with { mut c => if c.frame.window != 0 { let _ = Native.cursor(visible) } }
+    }
+    fn fullscreen() {
+        state.with { mut c =>
+            let w = c.frame.window
+            if w != 0 { let _ = Native.fullscreen(w, if (Native.flags(w) & 0x1001) != 0 { 0 } else { 0x1001 }) }
+        }
+    }
+    fn begin(colour: u32, alpha: f64) {
+        state.with { mut c => canvas_begin(mut c.frame, colour, alpha) }
+    }
+    fn line(x: f64, y: f64, x2: f64, y2: f64, width: f64, colour: u32, alpha: f64) {
+        state.with { mut c => canvas_line(c.frame, x, y, x2, y2, width, colour, alpha) }
+    }
+    fn dot(x: f64, y: f64, radius: f64, colour: u32, alpha: f64) {
+        state.with { mut c => canvas_dot(c.frame, x, y, radius, colour, alpha) }
+    }
+    fn glow(x: f64, y: f64, radius: f64, colour: u32, alpha: f64) {
+        state.with { mut c => canvas_glow(mut c.frame, x, y, radius, colour, alpha) }
+    }
+    fn rect(x: f64, y: f64, w: f64, h: f64, colour: u32, alpha: f64) {
+        state.with { mut c => canvas_rect(c.frame, x, y, w, h, colour, alpha) }
+    }
+    fn text(x: f64, y: f64, size: f64, colour: u32, alpha: f64, align: i32, text: [u8]) {
+        state.with { mut c => canvas_text(c.frame, x, y, size, colour, alpha, align, text) }
+    }
+    fn date(x: f64, y: f64, size: f64, colour: u32, timestamp: i64, format: str) {
+        state.with { mut c => canvas_date(c.frame, x, y, size, colour, timestamp, format) }
+    }
+    fn image(path: str, x: f64, y: f64, w: f64, h: f64, tint: u32, alpha: f64) -> i32 {
+        state.with { mut c => canvas_image(mut c.frame, path, x, y, w, h, tint, alpha) }
+    }
+    fn shot(directory: str) -> i32 { state.with { mut c => canvas_shot(c.frame, directory) } }
+    fn present() -> i32 { state.with { mut c => canvas_present(mut c) } }
+    fn close() -> i32 { state.with { mut c => canvas_close(mut c) } }
+}
+
+priv fn canvas_dispose(move state: std.sync.Mutex<CanvasState>) needs { Native, std.sys.Process, std.sys.Fs, std.sys.Signals } {
+    let c = state.into_inner()
+    let _ = canvas_finish(move c)
+}
+
+priv fn canvas_close(mut c: CanvasState) -> i32 needs { Native, std.sys.Process, std.sys.Fs, std.sys.Signals } {
+    canvas_finish(std.mem.replace(mut c, CanvasState {}))
+}
+
+priv fn canvas_finish(move c: CanvasState) -> i32 needs { Native, std.sys.Process, std.sys.Fs, std.sys.Signals } {
+    let CanvasState { frame, file, video, signals } = move c
+    let ok = !frame.failed
+    if frame.active && frame.sink is .Png && ok {
+        let fd = if file is .Some(f) { f.borrow().raw_fd() } else { 1 }
+        ok = frame.last != 0 && canvas_png(frame.last, fd)
+    }
+    match move file {
+        .Some(fd) => try { std.sys.Fs.close(move fd)? } catch { std.sys.IoError { .. } => { ok = false } },
+        .None => {},
+    }
+    match move video {
+        .Some(child) => { ok = finish_video(move child) && ok },
+        .None => {},
+    }
+    match move signals {
+        .Some(w) => try { w.close()? } catch { std.sys.IoError { .. } => { ok = false } },
+        .None => {},
+    }
+    if frame.texture != 0 { Native.close_texture(frame.texture) }
+    if frame.renderer != 0 { Native.close_renderer(frame.renderer) }
+    if frame.window != 0 { Native.close_window(frame.window) }
+    if frame.active && frame.sink is .Window { Native.quit() }
+    if frame.cr != 0 { Native.destroy(frame.cr) }
+    if frame.surface != 0 { Native.destroy_surface(frame.surface) }
+    if frame.font != 0 { Native.destroy_font(frame.font) }
+    if frame.glow != 0 { Native.destroy_surface(frame.glow) }
+    if frame.last != 0 { Native.destroy_surface(frame.last) }
+    for g in frame.masks { Native.destroy_surface(g.surface) }
+    for im in frame.images {
+        for level in im.levels { Native.destroy_surface(level) }
+        for t in im.tints { Native.destroy_surface(t.surface) }
+    }
+    if ok { 1 } else { 0 }
+}
+
+priv fn canvas_open(mut c: CanvasState, w: i32, h: i32, flags: i32, screen: i32, opts: CanvasOptions, fps: i32) -> i32 needs { Native, std.Unsafe, std.sys.Process, std.sys.Fs, std.sys.Signals, std.sys.Stdio } {
+    let CanvasOptions { position: pos, title, font, output } = opts
+    if c.frame.active || (flags & 192) == 192 || (output.is_empty() && (flags & 192) != 0) { return 0 }
+    if pos.contains("\0") || title.contains("\0") || font.contains("\0") || output.contains("\0") { return 0 }
+    if !output.is_empty() && (w < 1 || h < 1 || w > 16384 || h > 16384) { return 0 }
+    c.frame.font = canvas_font(font)
+    if c.frame.font == 0 { std.sys.Stdio.eprintln("bloodline: cannot load font '$font'"); return 0 }
+    c.frame.active = true
+    c.frame.multi = (flags & 32) != 0
+    let ok = if output.is_empty() {
+        window_open(mut c.frame, w, h, flags, screen, pos, title)
+    } else {
+        c.frame.sink = if (flags & 64) != 0 { .Video } else if (flags & 128) != 0 { .Png } else { .Ppm }
+        canvas_surface(mut c.frame, w, h, w, h) && sink_open(mut c, output, fps)
+    }
+    if !ok {
+        c.frame.failed = true
+        let _ = canvas_close(mut c)
+        return 0
+    }
+    1
+}
+
+priv fn terminated(s: str) -> Vec<u8> {
+    let b = std.bytes.of_str(s)
+    b.push(0)
+    b
+}
+
+priv fn canvas_surface(mut f: Frame, pw: i32, ph: i32, w: i32, h: i32) -> bool needs { Native } {
+    let surface = Native.surface(0, pw, ph)
+    if Native.surface_status(surface) != 0 {
+        Native.destroy_surface(surface)
+        return false
+    }
+    if f.cr != 0 { Native.destroy(f.cr) }
+    if f.surface != 0 { Native.destroy_surface(f.surface) }
+    f.surface = surface
+    f.pw = pw
+    f.ph = ph
+    f.w = w
+    f.h = h
+    f.sx = pw.to_f64() / w.to_f64()
+    f.sy = ph.to_f64() / h.to_f64()
+    Native.device_scale(surface, f.sx, f.sy)
+    f.cr = Native.context(surface)
+    Native.cap(f.cr, 1)
+    Native.antialias(f.cr, if f.multi { 6 } else { 5 })
+    Native.set_face(f.cr, f.font)
+    let opts = Native.options()
+    Native.font_aa(opts, 2)
+    Native.hint_style(opts, 2)
+    Native.hint_metrics(opts, 1)
+    Native.set_options(f.cr, opts)
+    Native.destroy_options(opts)
+    Native.status(f.cr) == 0
 }

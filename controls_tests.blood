@@ -22,7 +22,7 @@ test "window options reach the native window flags and placement" {
 }
 
 test "playback controls pause, jump to the next entry and resume" {
-    provide { Canvas, Math } {
+    provide { std.sys.Host, std.Unsafe, Native, Math } { provide { LiveCanvas } {
         let h = example_history()
         let s = Settings { realtime: true }
         let r = Replay { first: 0, limit: 3, next: 0, clock: 100.0 }
@@ -44,11 +44,11 @@ test "playback controls pause, jump to the next entry and resume" {
         assert v.selected != Focus.None
         keypress(27, mut v, mut r, mut s, h)
         assert v.quit
-    }
+    } }
 }
 
 test "visibility controls cycle labels and toggle tree, root, key and users" {
-    provide { Canvas, Math } {
+    provide { std.sys.Host, std.Unsafe, Native, Math } { provide { LiveCanvas } {
         let h = example_history()
         let s = Settings {}
         let r = Replay { first: 0, limit: 3, next: 0, clock: 100.0 }
@@ -73,11 +73,11 @@ test "visibility controls cycle labels and toggle tree, root, key and users" {
         keypress('c', mut v, mut r, mut s, h)
         keypress('k', mut v, mut r, mut s, h)
         assert v.splash > 0.0 && s.key
-    }
+    } }
 }
 
 test "drag, rotate, change camera, zoom, scrub and disable input" {
-    provide { Canvas, Math } {
+    provide { std.sys.Host, std.Unsafe, Native, Math } { provide { LiveCanvas } {
         let h = example_history()
         let s = Settings {}
         let r = Replay { first: 0, limit: 3, next: 0, clock: 100.0 }
@@ -103,7 +103,7 @@ test "drag, rotate, change camera, zoom, scrub and disable input" {
         assert !v.quit
         handle(1, [0, 0, 0], mut v, mut r, mut s, h)
         assert v.quit
-    }
+    } }
 }
 
 test "auto rotation fits a tall tree unless disabled" {
@@ -124,7 +124,7 @@ test "auto rotation fits a tall tree unless disabled" {
 }
 
 test "selected file gets its configured ring colour in the exported frame" {
-    provide { std.sys.Host, Canvas, Math } {
+    provide { std.sys.Host, std.Unsafe, Native, Math } { provide { LiveCanvas } {
         let dir = std.r#test.TempDir.with_prefix("bloodline_focus")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let path = dir.join("focus.ppm")?
@@ -143,5 +143,5 @@ test "selected file gets its configured ring colour in the exported frame" {
             if bytes[i - 2] == 250 && bytes[i - 1] == 1 && bytes[i] == 2 { hits += 1 }
         }
         assert hits > 8
-    }
+    } }
 }

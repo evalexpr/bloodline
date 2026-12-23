@@ -1,0 +1,238 @@
+namespace bloodline
+
+priv struct Picture {
+    levels: Vec<u64> = []
+    tints: Vec<Tinted> = []
+    evict: u64 = 0
+}
+
+@derive(Copy)
+priv struct Tinted {
+    level: u64
+    tint: u32
+    surface: u64
+}
+
+@derive(Copy)
+priv struct GlowMask {
+    diameter: i32
+    used: u64
+    surface: u64
+}
+
+priv fn checked_surface(s: u64) -> u64 needs { Native } {
+    if Native.surface_status(s) == 0 { return s }
+    Native.destroy_surface(s)
+    0
+}
+
+// TurboJPEG exposes a status-returning ABI, so a corrupt JPEG cannot unwind
+// across the language boundary. Cairo's ARGB32 is BGRA in memory here.
+priv fn decode_jpeg(bytes: [u8]) -> u64 needs { Native, std.Unsafe } {
+    let handle = Native.jpeg_init()
+    if handle == 0 { return 0 }
+    defer { let _ = Native.jpeg_close(handle) }
+    let w = 0i32
+    let h = 0i32
+    let sub = 0i32
+    let space = 0i32
+    if Native.jpeg_info(handle, bytes, mut w, mut h, mut sub, mut space) != 0 { return 0 }
+    let surface = checked_surface(Native.surface(0, w, h))
+    if surface == 0 { return 0 }
+    Native.flush(surface)
+    let pixels = Native.data(surface)
+    let stride = Native.stride(surface)
+    let cmyk = space == 3 || space == 4
+    if Native.jpeg_read(handle, bytes, pixels, w, stride, h, if cmyk { 11 } else { 8 }, 0) != 0 {
+        Native.destroy_surface(surface)
+        return 0
+    }
+    if cmyk {
+        for y in 0..h.to_u64() {
+            for x in 0..w.to_u64() {
+                let i = y * stride.to_u64() / 4 + x
+                let v = pixels.read_at(i)
+                let k = v >> 24
+                let r = (v & 255) * k / 255
+                let g = ((v >> 8) & 255) * k / 255
+                let b = ((v >> 16) & 255) * k / 255
+                pixels.write_at(i, 0xff000000 | (r << 16) | (g << 8) | b)
+            }
+        }
+    }
+    Native.dirty(surface)
+    surface
+}
+
+priv fn load_image(path: str) -> u64 needs { Native, std.Unsafe, std.sys.Fs } {
+    let png = checked_surface(Native.png(terminated(path)))
+    if png != 0 { return png }
+    let bytes = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => return 0 }
+    if bytes.len() < 3 || bytes[0] != 255 || bytes[1] != 216 || bytes[2] != 255 { return 0 }
+    decode_jpeg(bytes.view_of())
+}
+
+priv fn scaled_surface(base: u64, format: i32, w: i32, h: i32) -> u64 needs { Native } {
+    let s = checked_surface(Native.surface(format, w, h))
+    if s == 0 { return 0 }
+    let cr = Native.context(s)
+    Native.scale(cr, w.to_f64() / Native.width(base).to_f64(), h.to_f64() / Native.height(base).to_f64())
+    Native.source(cr, base, 0.0, 0.0)
+    Native.filter(Native.pattern(cr), 1)
+    Native.operator(cr, 1)
+    Native.paint(cr)
+    Native.destroy(cr)
+    s
+}
+
+priv fn tinted_surface(base: u64, tint: u32) -> u64 needs { Native, std.Unsafe } {
+    let w = Native.width(base)
+    let h = Native.height(base)
+    // Convert RGB24, A8 and indexed PNGs to premultiplied ARGB first.
+    let s = scaled_surface(base, 0, w, h)
+    if s == 0 { return 0 }
+    Native.flush(s)
+    let pixels = Native.data(s)
+    let stride = Native.stride(s).to_u64() / 4
+    for y in 0..h.to_u64() {
+        for x in 0..w.to_u64() {
+            let i = y * stride + x
+            let p = pixels.read_at(i)
+            let r = ((p >> 16) & 255) * ((tint >> 16) & 255) / 255
+            let g = ((p >> 8) & 255) * ((tint >> 8) & 255) / 255
+            let b = (p & 255) * (tint & 255) / 255
+            pixels.write_at(i, (p & 0xff000000) | (r << 16) | (g << 8) | b)
+        }
+    }
+    Native.dirty(s)
+    s
+}
+
+priv fn picture_level(mut pic: Picture, width: f64, height: f64, tint: u32) -> u64 needs { Native, std.Unsafe } {
+    let i = 0u64
+    while i < 14 {
+        let w = Native.width(pic.levels[i]) / 2
+        let h = Native.height(pic.levels[i]) / 2
+        if w < 1 || h < 1 || w.to_f64() < width || h.to_f64() < height { break }
+        if i + 1 == pic.levels.len() {
+            let level = scaled_surface(pic.levels[i], 0, w, h)
+            if level == 0 { break }
+            pic.levels.push(level)
+        }
+        i += 1
+    }
+    let base = pic.levels[i]
+    if tint == 0xffffff { return base }
+    for t in pic.tints { if t.level == i && t.tint == tint { return t.surface } }
+    let surface = tinted_surface(base, tint)
+    if surface == 0 { return base }
+    let item = Tinted { level: i, tint, surface }
+    if pic.tints.len() < 256 { pic.tints.push(item) } else {
+        Native.destroy_surface(pic.tints[pic.evict].surface)
+        pic.tints[pic.evict] = item
+        pic.evict = (pic.evict + 1) % 256
+    }
+    surface
+}
+
+priv fn canvas_image(mut f: Frame, path: str, x: f64, y: f64, width: f64, height: f64, tint: u32, alpha: f64) -> i32 needs { Native, std.Unsafe, std.sys.Fs, std.sys.Stdio } {
+    if f.cr == 0 || path.is_empty() || path.contains("\0") { return 0 }
+    let i = f.image_index.lookup(path) ?? f.images.len()
+    if i == f.images.len() {
+        let pic = Picture {}
+        let s = load_image(path)
+        if s != 0 { pic.levels.push(s) } else {
+            let _ = (try std.sys.Stdio.write_err_bytes("bloodline: cannot load image '$path'\n")).ok()
+        }
+        f.image_index.insert(path.clone(), i)
+        f.images.push(pic)
+    }
+    if f.images[i].levels.is_empty() { return 0 }
+    if !finite_pair(x, y) || !finite_pair(width, height) || !(alpha > 0.0) { return 1 }
+    let base = f.images[i].levels[0]
+    let iw = Native.width(base).to_f64()
+    let ih = Native.height(base).to_f64()
+    let w = width
+    let h = height
+    if w <= 0.0 && h <= 0.0 { w = iw; h = ih }
+    else if w <= 0.0 { w = h * iw / ih }
+    else if h <= 0.0 { h = w * ih / iw }
+    if w > 32768.0 || h > 32768.0 || !visible(f, x, y, x + w, y + h) { return 1 }
+    let s = picture_level(mut f.images[i], w * f.sx, h * f.sy, tint & 0xffffff)
+    let lw = Native.width(s).to_f64()
+    let lh = Native.height(s).to_f64()
+    Native.save(f.cr)
+    Native.translate(f.cr, x, y)
+    Native.scale(f.cr, w / lw, h / lh)
+    Native.source(f.cr, s, 0.0, 0.0)
+    Native.filter(Native.pattern(f.cr), 4)
+    Native.extend(Native.pattern(f.cr), 3)
+    Native.path(f.cr)
+    Native.rect(f.cr, 0.0, 0.0, lw, lh)
+    if alpha >= 1.0 { Native.fill(f.cr) } else { Native.clip(f.cr); Native.alpha(f.cr, alpha) }
+    Native.restore(f.cr)
+    1
+}
+
+priv fn make_glow() -> u64 needs { Native, Math, std.Unsafe } {
+    let s = checked_surface(Native.surface(2, 256, 256))
+    if s == 0 { return 0 }
+    Native.flush(s)
+    let data = std.ffi.MutPtr.from_raw<u8>(Native.data(s).raw())
+    let stride = Native.stride(s).to_u64()
+    for y in 0..256 {
+        for x in 0..256 {
+            let dx = (x.to_f64() - 127.5) / 128.0
+            let dy = (y.to_f64() - 127.5) / 128.0
+            let t = 1.0 - Math.sqrt(dx * dx + dy * dy)
+            if t > 0.0 { data.write_at(y * stride + x, (255.0 * t * t + 0.5).to_u8()) }
+        }
+    }
+    Native.dirty(s)
+    s
+}
+
+priv fn glow_mask(mut f: Frame, d: i32) -> u64 needs { Native } {
+    let evict = 0u64
+    for i in 0..f.masks.len() {
+        if f.masks[i].diameter == d {
+            f.masks[i].used = f.number
+            return f.masks[i].surface
+        }
+        if f.masks[i].used < f.masks[evict].used { evict = i }
+    }
+    let surface = scaled_surface(f.glow, 2, d, d)
+    if surface == 0 { return 0 }
+    let g = GlowMask { diameter: d, used: f.number, surface }
+    if f.masks.len() < 48 { f.masks.push(g) } else {
+        Native.destroy_surface(f.masks[evict].surface)
+        f.masks[evict] = g
+    }
+    surface
+}
+
+priv fn canvas_glow(mut f: Frame, x: f64, y: f64, r: f64, colour: u32, alpha: f64) needs { Native, Math, std.Unsafe } {
+    if f.cr == 0 || !(alpha > 0.0 && r > 0.0 && r <= 16384.0) || !visible(f, x - r, y - r, x + r, y + r) { return }
+    if f.glow == 0 { f.glow = make_glow() }
+    if f.glow == 0 { return }
+    let d = (2.0 * r * f.sx + 0.5).to_i32()
+    if d > 64 { d = (d + 2) / 4 * 4 }
+    let mask = if d >= 16 && d <= 768 { glow_mask(mut f, d) } else { 0u64 }
+    Native.save(f.cr)
+    Native.operator(f.cr, 12) // CAIRO_OPERATOR_ADD
+    canvas_colour(f.cr, colour, alpha)
+    if mask != 0 {
+        Native.scale(f.cr, 1.0 / f.sx, 1.0 / f.sy)
+        let left = Math.floor(x * f.sx - d.to_f64() / 2.0 + 0.5)
+        let top = Math.floor(y * f.sy - d.to_f64() / 2.0 + 0.5)
+        Native.mask(f.cr, mask, left, top)
+    } else {
+        Native.translate(f.cr, x - r, y - r)
+        Native.scale(f.cr, r / 128.0, r / 128.0)
+        let pattern = Native.surface_pattern(f.glow)
+        Native.filter(pattern, 4) // bilinear, including when downscaling tiny glows
+        Native.mask_pattern(f.cr, pattern)
+        Native.destroy_pattern(pattern)
+    }
+    Native.restore(f.cr)
+}
