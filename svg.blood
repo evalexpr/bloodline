@@ -1,0 +1,1299 @@
+namespace bloodline
+
+// Loop timeline, as fractions of one replay: history plays across
+// [SVG_PLAY0, SVG_PLAY0 + SVG_PLAY], holds, then the scene fades and restarts.
+priv const SVG_PLAY0: f64 = 0.012
+priv const SVG_PLAY: f64 = 0.83
+priv const SVG_HOLD: f64 = 0.93
+priv const SVG_GONE: f64 = 0.985
+priv const SVG_STEP: f64 = 0.0004
+
+// Caps that keep the document bounded however long the log is.
+priv const SVG_MAX_FILES: u64 = 400
+priv const SVG_MAX_DIRS: u64 = 220
+priv const SVG_MAX_DEPTH: u64 = 9
+priv const SVG_MAX_USERS: u64 = 14
+priv const SVG_MAX_BEAMS: u64 = 300
+priv const SVG_MAX_FILE_LABELS: u64 = 24
+priv const SVG_MAX_DIR_LABELS: u64 = 20
+priv const SVG_MAX_DATES: u64 = 24
+priv const SVG_CAMERA_STEPS: u64 = 10
+
+priv const SVG_TAU: f64 = 6.283185307179586
+priv const SVG_GOLDEN: f64 = 2.399963229728653
+priv const SVG_SPACING: f64 = 6.5
+priv const SVG_FONT: str = "Inter,ui-sans-serif,system-ui,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif"
+
+priv struct SvgSeen {
+    pub key: str
+    pub first: u64
+    pub last: u64
+    pub deleted: bool
+    pub touches: u64
+    pub colour: Option<u32> = .None
+    pub kept: u64 = 0
+}
+
+priv struct SvgDir {
+    pub key: str
+    pub name: str
+    pub parent: u64
+    pub depth: u64
+    pub born: f64
+    pub children: Vec<u64> = []
+    pub files: Vec<u64> = []
+    pub weight: f64 = 0.0
+    pub gone: f64 = 0.0
+    pub lo: f64 = 0.0
+    pub hi: f64 = 0.0
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+}
+
+priv struct SvgFile {
+    pub name: str
+    pub dir: u64
+    pub colour: u32
+    pub born: f64
+    pub died: f64
+    pub touches: u64
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+}
+
+priv struct SvgUser {
+    pub name: str
+    pub colour: u32
+    pub touches: u64
+    pub kept: u64 = 0
+}
+
+@derive(Copy)
+priv struct SvgBeam {
+    pub user: u64
+    pub file: u64
+    pub time: i64
+    pub at: f64
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+}
+
+priv struct SvgPlan {
+    pub t0: i64
+    pub t1: i64
+    pub changes: u64
+    pub paths: u64
+    pub people: u64
+    pub times: Vec<i64> = []
+    pub files: Vec<SvgFile> = []
+    pub dirs: Vec<SvgDir> = []
+    pub users: Vec<SvgUser> = []
+    pub beams: Vec<SvgBeam> = []
+    pub scale: f64 = 1.0
+    pub unit: f64 = 1.0
+}
+
+/// Paired `keyTimes` and `values` lists for one SMIL animation. Times are
+/// forced strictly increasing from 0 and the list always ends at 1.
+priv struct SvgKeys {
+    pub times: str = ""
+    pub values: str = ""
+    pub last: f64 = -1.0
+}
+
+/// A standalone animated SVG replay of `h`: a branching directory tree grows
+/// over `s.duration` seconds (20 when unset), files pop in as luminous
+/// clusters, contributors move between the files they touch and trace beams
+/// to them, then the scene fades and loops. No scripts; SMIL and CSS only.
+pub fn animated_svg(h: History, s: Settings) -> str needs { Math } {
+    let width: i32 = if s.width > 0 { s.width } else { 1280 }
+    let height: i32 = if s.height > 0 { s.height } else { 720 }
+    let dur: f64 = if s.duration > 0.0 { s.duration } else { 20.0 }
+    let w = width.to_f64()
+    let hh = height.to_f64()
+    let out = ""
+    svg_head(mut out, s, width, height)
+    if h.changes.is_empty() {
+        out.push("<text x=\"")
+        svg_num(mut out, w / 2.0, 1)
+        out.push("\" y=\"")
+        svg_num(mut out, hh / 2.0, 1)
+        out.push("\" text-anchor=\"middle\" font-size=\"")
+        svg_num(mut out, s.font_size * s.font_scale, 1)
+        out.push("\" fill=\"")
+        svg_hex(mut out, s.font_colour)
+        out.push("\" opacity=\".6\">No history to replay</text>\n")
+        svg_overlay(mut out, s, w, hh, "")
+        out.push("</svg>\n")
+        return out
+    }
+    let plan = svg_plan(h, s)
+    svg_layout(mut plan, s, w, hh)
+    let tail = "dur=\""
+    svg_num(mut tail, dur, 3)
+    tail.push("s\" repeatCount=\"indefinite\"/>")
+    out.push("<g>")
+    svg_scene_fade(mut out, tail)
+    svg_camera_open(mut out, plan, w, hh, tail)
+    if !svg_hidden(s, "tree") {
+        svg_tree(mut out, plan, s, tail)
+    }
+    if !svg_hidden(s, "files") {
+        svg_files(mut out, plan, s, tail)
+    }
+    if !svg_hidden(s, "users") {
+        svg_beams(mut out, plan, tail)
+        svg_users(mut out, plan, s, tail)
+    }
+    if !svg_hidden(s, "dirnames") {
+        svg_dir_labels(mut out, plan, s, tail)
+    }
+    if !svg_hidden(s, "filenames") {
+        svg_file_labels(mut out, plan, s, dur, tail)
+    }
+    out.push("</g></g></g>\n")
+    if !svg_hidden(s, "date") {
+        svg_dates(mut out, plan, s, w, tail)
+    }
+    if !svg_hidden(s, "progress") {
+        svg_progress(mut out, s, w, hh, tail)
+    }
+    let stats = ""
+    svg_count(mut stats, plan.paths, "file", "files")
+    stats.push(" · ")
+    svg_count(mut stats, plan.people, "contributor", "contributors")
+    stats.push(" · ")
+    svg_count(mut stats, plan.changes, "change", "changes")
+    out.push("</g>\n")
+    svg_overlay(mut out, s, w, hh, stats)
+    out.push("</svg>\n")
+    out
+}
+
+priv fn svg_head(mut out: str, s: Settings, width: i32, height: i32) {
+    let label = if s.title.is_empty() { "Bloodline replay" } else { s.title.clone() }
+    out.push("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"")
+    out.push_i64(width.to_i64())
+    out.push("\" height=\"")
+    out.push_i64(height.to_i64())
+    out.push("\" viewBox=\"0 0 ")
+    out.push_i64(width.to_i64())
+    out.push(" ")
+    out.push_i64(height.to_i64())
+    out.push("\" role=\"img\" aria-label=\"")
+    svg_escape(mut out, label)
+    out.push("\">\n<title>")
+    svg_escape(mut out, label)
+    out.push("</title>\n<style>text{font-family:")
+    out.push(SVG_FONT)
+    out.push("}</style>\n<defs>\n<radialGradient id=\"bl-sky\" cx=\"50%\" cy=\"46%\" r=\"70%\"><stop offset=\"0\" stop-color=\"")
+    svg_hex(mut out, svg_mix(s.background_colour, 0x3b5ea8, 0.32))
+    out.push("\"/><stop offset=\".55\" stop-color=\"")
+    svg_hex(mut out, svg_mix(s.background_colour, 0x24386e, 0.18))
+    out.push("\"/><stop offset=\"1\" stop-color=\"")
+    svg_hex(mut out, s.background_colour)
+    out.push("\"/></radialGradient>\n")
+    if !svg_hidden(s, "bloom") {
+        let blur = 2.2 * svg_clamp(s.bloom_multiplier, 0.1, 4.0)
+        let gain = svg_clamp(s.bloom_intensity, 0.0, 2.0)
+        out.push("<filter id=\"bl-bloom\" x=\"-30%\" y=\"-30%\" width=\"160%\" height=\"160%\"><feGaussianBlur in=\"SourceGraphic\" stdDeviation=\"")
+        svg_num(mut out, blur, 2)
+        out.push("\" result=\"b\"/><feComponentTransfer in=\"b\" result=\"g\"><feFuncA type=\"linear\" slope=\"")
+        svg_num(mut out, 0.6 + gain, 2)
+        out.push("\"/></feComponentTransfer><feMerge><feMergeNode in=\"g\"/><feMergeNode in=\"SourceGraphic\"/></feMerge></filter>\n")
+    }
+    out.push("</defs>\n<rect width=\"100%\" height=\"100%\" fill=\"")
+    svg_hex(mut out, s.background_colour)
+    out.push("\"/>\n<rect width=\"100%\" height=\"100%\" fill=\"url(#bl-sky)\"/>\n")
+}
+
+priv fn svg_overlay(mut out: str, s: Settings, w: f64, hh: f64, stats: str) {
+    let size = s.font_size * s.font_scale
+    let y = hh - 22.0
+    if !s.title.is_empty() {
+        out.push("<text x=\"24\" y=\"")
+        svg_num(mut out, y - size * 1.25, 1)
+        out.push("\" font-size=\"")
+        svg_num(mut out, size * 1.35, 1)
+        out.push("\" font-weight=\"600\" letter-spacing=\".02em\" fill=\"")
+        svg_hex(mut out, s.font_colour)
+        out.push("\">")
+        svg_escape(mut out, s.title)
+        out.push("</text>\n")
+    }
+    if !stats.is_empty() {
+        out.push("<text x=\"24\" y=\"")
+        svg_num(mut out, y, 1)
+        out.push("\" font-size=\"")
+        svg_num(mut out, size * 0.8, 1)
+        out.push("\" fill=\"")
+        svg_hex(mut out, s.font_colour)
+        out.push("\" opacity=\".55\">")
+        svg_escape(mut out, stats)
+        out.push("</text>\n")
+    }
+    let _ = w
+}
+
+// ---- Plan: order the log, cap it, and build the directory tree. ----
+
+priv fn svg_plan(h: History, s: Settings) -> SvgPlan {
+    let order: Vec<(i64, u64)> = []
+    for i in 0..h.changes.len() {
+        order.push((h.changes[i].time, i))
+    }
+    order.sort_by { a, b => if a.0 != b.0 { a.0.cmp(b.0) } else { a.1.cmp(b.1) } }
+    let t0 = order[0].0
+    let t1 = order[order.len() - 1].0
+    let seen: Vec<SvgSeen> = []
+    let by_path: Map<str, u64> = Map.new()
+    let people: Vec<SvgUser> = []
+    let by_user: Map<str, u64> = Map.new()
+    let at_seen: Vec<u64> = []
+    let at_user: Vec<u64> = []
+    for p in 0..order.len() {
+        let c = h.changes[order[p].1]
+        let key = svg_clean_path(c.path)
+        let si: u64 = if by_path.lookup(key) is .Some(i) {
+            i
+        } else {
+            let i = seen.len()
+            by_path.insert(key.clone(), i)
+            seen.push(SvgSeen { key, first: p, last: p, deleted: false, touches: 0 })
+            i
+        }
+        seen[si].touches += 1
+        seen[si].last = p
+        seen[si].deleted = c.action == Action.Delete
+        if seen[si].colour.is_none() && c.colour.is_some() {
+            seen[si].colour = c.colour
+        }
+        let ui: u64 = if by_user.lookup(c.user) is .Some(i) {
+            i
+        } else {
+            let i = people.len()
+            by_user.insert(c.user.clone(), i)
+            people.push(SvgUser { name: c.user.clone(), colour: svg_user_colour(c.user, s.hash_seed), touches: 0 })
+            i
+        }
+        people[ui].touches += 1
+        at_seen.push(si)
+        at_user.push(ui)
+    }
+    let plan = SvgPlan { t0, t1, changes: order.len(), paths: seen.len(), people: people.len() }
+    for o in order {
+        plan.times.push(o.0)
+    }
+    let cap = if s.max_files > 0 && s.max_files < SVG_MAX_FILES { s.max_files } else { SVG_MAX_FILES }
+    let keep = svg_top(seen.len(), cap) { i => if seen[i].deleted { seen[i].touches } else { seen[i].touches * 2 } }
+    let root_born = svg_frac(plan, 0)
+    plan.dirs.push(SvgDir { key: "", name: "", parent: 0, depth: 0, born: root_born })
+    let by_dir: Map<str, u64> = Map.new()
+    for si in keep {
+        let fi = plan.files.len()
+        seen[si].kept = fi + 1
+        let parts: Vec<str> = []
+        for part in seen[si].key.split("/") {
+            if !part.is_empty() {
+                parts.push(part.clone())
+            }
+        }
+        let name = if parts.is_empty() { seen[si].key.clone() } else { parts[parts.len() - 1].clone() }
+        let born = svg_frac(plan, seen[si].first)
+        let died = if seen[si].deleted { svg_max(svg_frac(plan, seen[si].last), born + 0.02) } else { -1.0 }
+        let depth = if parts.len() > 0 { svg_min_u64(parts.len() - 1, SVG_MAX_DEPTH) } else { 0 }
+        let cur: u64 = 0
+        let acc = ""
+        for j in 0..depth {
+            acc.push("/")
+            acc.push(parts[j])
+            if by_dir.lookup(acc) is .Some(d) {
+                cur = d
+            } else {
+                if plan.dirs.len() >= SVG_MAX_DIRS {
+                    break
+                }
+                let d = plan.dirs.len()
+                by_dir.insert(acc.clone(), d)
+                plan.dirs.push(SvgDir { key: acc.clone(), name: parts[j].clone(), parent: cur, depth: j + 1, born })
+                plan.dirs[cur].children.push(d)
+                cur = d
+            }
+        }
+        plan.dirs[cur].files.push(fi)
+        let colour = seen[si].colour ?? svg_file_colour(name, s.hash_seed)
+        plan.files.push(SvgFile { name, dir: cur, colour, born, died, touches: seen[si].touches })
+    }
+    for f in plan.files {
+        let end = if f.died < 0.0 { 2.0 } else { f.died + 0.02 }
+        plan.dirs[f.dir].gone = svg_max(plan.dirs[f.dir].gone, end)
+    }
+    loop (i: u64 = plan.dirs.len()) {
+        if i <= 1 {
+            break
+        }
+        let p = plan.dirs[i - 1].parent
+        plan.dirs[p].gone = svg_max(plan.dirs[p].gone, plan.dirs[i - 1].gone)
+        continue(i - 1)
+    }
+    plan.dirs[0].gone = 2.0
+    let cast = svg_top(people.len(), SVG_MAX_USERS) { i => people[i].touches }
+    for ui in cast {
+        let ki = plan.users.len()
+        people[ui].kept = ki + 1
+        plan.users.push(SvgUser { name: people[ui].name.clone(), colour: people[ui].colour, touches: people[ui].touches })
+    }
+    let picks: Vec<u64> = []
+    for p in 0..order.len() {
+        if seen[at_seen[p]].kept > 0 && people[at_user[p]].kept > 0 {
+            picks.push(p)
+        }
+    }
+    let n = picks.len()
+    let take = svg_min_u64(n, SVG_MAX_BEAMS)
+    for k in 0..take {
+        let p = picks[k * n / take]
+        plan.beams.push(SvgBeam {
+            user: people[at_user[p]].kept - 1
+            file: seen[at_seen[p]].kept - 1
+            time: order[p].0
+            at: svg_frac(plan, p)
+        })
+    }
+    plan
+}
+
+/// Indices of the `cap` highest-scoring items, ties to the earlier index,
+/// returned in ascending index order.
+priv fn svg_top(n: u64, cap: u64, score: u64 -> u64) -> Vec<u64> {
+    let all: Vec<(u64, u64)> = []
+    for i in 0..n {
+        all.push((score(i), i))
+    }
+    if n > cap {
+        all.sort_by { a, b => if a.0 != b.0 { b.0.cmp(a.0) } else { a.1.cmp(b.1) } }
+    }
+    let kept: Vec<u64> = []
+    for k in 0..svg_min_u64(n, cap) {
+        kept.push(all[k].1)
+    }
+    kept.sort()
+    kept
+}
+
+/// Where the change at position `p` of the time-ordered log falls in the
+/// loop. Like Gource's auto-skip, quiet spells shrink: the clock is 20% wall
+/// time and 80% change count, so a one-commit import still grows file by file.
+priv fn svg_frac(plan: SvgPlan, p: u64) -> f64 {
+    let n = plan.times.len()
+    if n <= 1 {
+        return SVG_PLAY0
+    }
+    let wall = if plan.t1 > plan.t0 { (plan.times[p] - plan.t0).to_f64() / (plan.t1 - plan.t0).to_f64() } else { 0.0 }
+    let rank = p.to_f64() / (n - 1).to_f64()
+    SVG_PLAY0 + (0.2 * wall + 0.8 * rank) * SVG_PLAY
+}
+
+priv fn svg_clean_path(p: str) -> str {
+    let out = ""
+    for part in p.split("/") {
+        if !part.is_empty() && part != "." {
+            if !out.is_empty() {
+                out.push("/")
+            }
+            out.push(part)
+        }
+    }
+    out
+}
+
+// ---- Layout: a balloon tree; each directory sits out from its parent in
+// its share of the parent's wedge, its files in a golden-angle cluster. ----
+
+priv fn svg_layout(mut plan: SvgPlan, s: Settings, w: f64, hh: f64) needs { Math } {
+    let nd = plan.dirs.len()
+    for i in 0..nd {
+        plan.dirs[i].weight = 1.0 + plan.dirs[i].files.len().to_f64()
+    }
+    loop (i: u64 = nd) {
+        if i <= 1 {
+            break
+        }
+        let d = i - 1
+        let p = plan.dirs[d].parent
+        plan.dirs[p].weight = plan.dirs[p].weight + plan.dirs[d].weight
+        continue(d)
+    }
+    plan.dirs[0].lo = 0.0
+    plan.dirs[0].hi = SVG_TAU
+    for i in 0..nd {
+        let total = 0.0
+        for k in plan.dirs[i].children {
+            total += plan.dirs[k].weight
+        }
+        let lo = plan.dirs[i].lo
+        let hi = plan.dirs[i].hi
+        let widest = if plan.dirs[i].depth == 0 { SVG_TAU } else { 2.2 }
+        if hi - lo > widest {
+            let mid = (lo + hi) / 2.0
+            lo = mid - widest / 2.0
+            hi = mid + widest / 2.0
+        }
+        let spin = if plan.dirs[i].depth == 0 { svg_angle(plan.dirs[i].key, s.hash_seed) } else { 0.0 }
+        let a = lo + spin
+        let kids = plan.dirs[i].children.clone()
+        for k in kids {
+            let share = (hi - lo) * plan.dirs[k].weight / total
+            let mid = a + share / 2.0
+            let base = 24.0 + svg_cluster(plan, i) + svg_cluster(plan, k)
+            let need = 9.0 * Math.sqrt(plan.dirs[k].weight) / svg_max(share, 0.05)
+            let reach = svg_clamp(need, base, base * 3.5)
+            plan.dirs[k].lo = a
+            plan.dirs[k].hi = a + share
+            plan.dirs[k].x = plan.dirs[i].x + reach * Math.cos(mid)
+            plan.dirs[k].y = plan.dirs[i].y + reach * Math.sin(mid)
+            a += share
+        }
+    }
+    let wide = svg_box(plan, 2.0)
+    let stretch = svg_clamp((w - 80.0) / (hh - 150.0) * (wide.3 - wide.1) / (wide.2 - wide.0), 1.0, 1.7)
+    for d in 0..nd {
+        plan.dirs[d].x = plan.dirs[d].x * stretch
+    }
+    for d in 0..nd {
+        let turn = svg_angle(plan.dirs[d].key, s.hash_seed)
+        let fs = plan.dirs[d].files.clone()
+        for k in 0..fs.len() {
+            let r = SVG_SPACING * Math.sqrt(k.to_f64() + 0.5)
+            let t = k.to_f64() * SVG_GOLDEN + turn
+            plan.files[fs[k]].x = plan.dirs[d].x + r * Math.cos(t)
+            plan.files[fs[k]].y = plan.dirs[d].y + r * Math.sin(t)
+        }
+    }
+    let box = svg_box(plan, 2.0)
+    let fit = svg_fit(box, w, hh)
+    plan.scale = svg_min(fit, 2.6)
+    plan.unit = svg_clamp(1.0 / plan.scale, 1.0, 3.0)
+    let reach = 26.0 * plan.unit
+    let at: Vec<(f64, f64)> = []
+    for b in plan.beams {
+        at.push((plan.files[b.file].x, plan.files[b.file].y))
+    }
+    let nb = plan.beams.len()
+    let start: u64 = 0
+    while start < nb {
+        let u = plan.beams[start].user
+        let t = plan.beams[start].time
+        let stop = start
+        let sx = 0.0
+        let sy = 0.0
+        while stop < nb && plan.beams[stop].user == u && plan.beams[stop].time == t {
+            sx += at[stop].0
+            sy += at[stop].1
+            stop += 1
+        }
+        let count = (stop - start).to_f64()
+        let a = svg_angle(plan.users[u].name, s.hash_seed + 7)
+        let ux = sx / count + reach * Math.cos(a)
+        let uy = sy / count + reach * Math.sin(a)
+        for b in start..stop {
+            plan.beams[b].x = ux
+            plan.beams[b].y = uy
+        }
+        start = stop
+    }
+}
+
+priv fn svg_cluster(plan: SvgPlan, d: u64) -> f64 needs { Math } {
+    SVG_SPACING * Math.sqrt(plan.dirs[d].files.len().to_f64() + 0.5)
+}
+
+/// Bounding box (min x, min y, max x, max y) of everything born by `until`.
+priv fn svg_box(plan: SvgPlan, until: f64) -> (f64, f64, f64, f64) {
+    let x0 = plan.dirs[0].x - 60.0
+    let y0 = plan.dirs[0].y - 60.0
+    let x1 = plan.dirs[0].x + 60.0
+    let y1 = plan.dirs[0].y + 60.0
+    for d in plan.dirs {
+        if d.born <= until {
+            x0 = svg_min(x0, d.x)
+            y0 = svg_min(y0, d.y)
+            x1 = svg_max(x1, d.x)
+            y1 = svg_max(y1, d.y)
+        }
+    }
+    for f in plan.files {
+        if f.born <= until {
+            x0 = svg_min(x0, f.x)
+            y0 = svg_min(y0, f.y)
+            x1 = svg_max(x1, f.x)
+            y1 = svg_max(y1, f.y)
+        }
+    }
+    let pad = 30.0
+    (x0 - pad, y0 - pad, x1 + pad, y1 + pad)
+}
+
+priv fn svg_fit(box: (f64, f64, f64, f64), w: f64, hh: f64) -> f64 {
+    let aw = svg_max(w - 80.0, 40.0)
+    let ah = svg_max(hh - 150.0, 40.0)
+    svg_min(aw / (box.2 - box.0), ah / (box.3 - box.1))
+}
+
+// ---- Emission. ----
+
+priv fn svg_scene_fade(mut out: str, tail: str) {
+    let k = SvgKeys {}
+    svg_key(mut k, 0.0, "0")
+    svg_key(mut k, 0.01, "1")
+    svg_key(mut k, SVG_HOLD, "1")
+    svg_key(mut k, SVG_GONE, "0")
+    svg_key_end(mut k, "0")
+    svg_animate(mut out, "opacity", k, tail)
+}
+
+priv fn svg_camera_open(mut out: str, plan: SvgPlan, w: f64, hh: f64, tail: str) {
+    out.push("<g transform=\"translate(")
+    svg_num(mut out, w / 2.0, 1)
+    out.push(" ")
+    svg_num(mut out, (hh - 150.0) / 2.0 + 70.0, 1)
+    out.push(")\"><g>")
+    let zoom = SvgKeys {}
+    let pan = SvgKeys {}
+    for j in 0..(SVG_CAMERA_STEPS + 1) {
+        let f = SVG_PLAY0 + SVG_PLAY * j.to_f64() / SVG_CAMERA_STEPS.to_f64()
+        let box = svg_box(plan, f + 0.015)
+        let k = svg_clamp(svg_fit(box, w, hh), plan.scale, plan.scale * 1.5)
+        let k = svg_min(k, 2.6)
+        let t = if j == 0 { 0.0 } else { f }
+        svg_key(mut zoom, t, svg_fmt(k, 4))
+        let p = svg_fmt(0.0 - (box.0 + box.2) / 2.0, 1)
+        p.push(" ")
+        p.push(svg_fmt(0.0 - (box.1 + box.3) / 2.0, 1))
+        svg_key(mut pan, t, p)
+    }
+    let zoom_last = svg_fmt(plan.scale, 4)
+    let box = svg_box(plan, 2.0)
+    let pan_last = svg_fmt(0.0 - (box.0 + box.2) / 2.0, 1)
+    pan_last.push(" ")
+    pan_last.push(svg_fmt(0.0 - (box.1 + box.3) / 2.0, 1))
+    svg_key_end(mut zoom, zoom_last)
+    svg_key_end(mut pan, pan_last)
+    out.push("<animateTransform attributeName=\"transform\" type=\"scale\" keyTimes=\"")
+    out.push(zoom.times)
+    out.push("\" values=\"")
+    out.push(zoom.values)
+    out.push("\" ")
+    out.push(tail)
+    out.push("<g><animateTransform attributeName=\"transform\" type=\"translate\" keyTimes=\"")
+    out.push(pan.times)
+    out.push("\" values=\"")
+    out.push(pan.values)
+    out.push("\" ")
+    out.push(tail)
+    out.push("\n")
+}
+
+priv fn svg_tree(mut out: str, plan: SvgPlan, s: Settings, tail: str) {
+    let u = plan.unit
+    out.push("<g fill=\"none\" stroke=\"")
+    svg_hex(mut out, s.dir_colour)
+    out.push("\" stroke-opacity=\".42\" stroke-width=\"")
+    svg_num(mut out, 1.3 * u, 2)
+    out.push("\" stroke-linecap=\"round\">\n")
+    let root_hidden = svg_hidden(s, "root")
+    for i in 1..plan.dirs.len() {
+        let d = plan.dirs[i]
+        if root_hidden && d.parent == 0 {
+            continue
+        }
+        let p = plan.dirs[d.parent]
+        let mx = (p.x + d.x) / 2.0
+        let my = (p.y + d.y) / 2.0
+        let bend = if i % 2 == 0 { 0.14 } else { -0.14 }
+        out.push("<path pathLength=\"1\" stroke-dasharray=\"1\" stroke-dashoffset=\"1\" d=\"M")
+        svg_num(mut out, p.x, 1)
+        out.push(" ")
+        svg_num(mut out, p.y, 1)
+        out.push("Q")
+        svg_num(mut out, mx - (d.y - p.y) * bend, 1)
+        out.push(" ")
+        svg_num(mut out, my + (d.x - p.x) * bend, 1)
+        out.push(" ")
+        svg_num(mut out, d.x, 1)
+        out.push(" ")
+        svg_num(mut out, d.y, 1)
+        out.push("\">")
+        let k = SvgKeys {}
+        let grow = svg_max(d.born - 0.022, 0.0)
+        svg_key(mut k, 0.0, "1")
+        svg_key(mut k, grow, "1")
+        svg_key(mut k, grow + 0.022, "0")
+        svg_key_end(mut k, "0")
+        svg_animate(mut out, "stroke-dashoffset", k, tail)
+        if d.gone <= 1.0 {
+            svg_fade(mut out, d.gone, "1", tail)
+        }
+        out.push("</path>\n")
+    }
+    out.push("</g>\n<g fill=\"")
+    svg_hex(mut out, s.dir_colour)
+    out.push("\" fill-opacity=\".7\">\n")
+    for i in 0..plan.dirs.len() {
+        if i == 0 && root_hidden {
+            continue
+        }
+        let d = plan.dirs[i]
+        out.push("<circle cx=\"")
+        svg_num(mut out, d.x, 1)
+        out.push("\" cy=\"")
+        svg_num(mut out, d.y, 1)
+        out.push("\" r=\"0\">")
+        let r = svg_fmt((if i == 0 { 3.2 } else { 2.0 }) * u, 2)
+        let k = SvgKeys {}
+        svg_key(mut k, 0.0, "0")
+        svg_key(mut k, d.born, "0")
+        svg_key(mut k, d.born + 0.01, r)
+        if d.gone <= 1.0 {
+            svg_key(mut k, d.gone, r)
+            svg_key(mut k, d.gone + 0.02, "0")
+            svg_key_end(mut k, "0")
+        } else {
+            svg_key_end(mut k, r)
+        }
+        svg_animate(mut out, "r", k, tail)
+        out.push("</circle>\n")
+    }
+    out.push("</g>\n")
+}
+
+priv fn svg_files(mut out: str, plan: SvgPlan, s: Settings, tail: str) {
+    let u = plan.unit
+    out.push("<g")
+    if !svg_hidden(s, "bloom") {
+        out.push(" filter=\"url(#bl-bloom)\"")
+    }
+    out.push(">\n")
+    let r = 3.0 * u
+    let full = svg_fmt(r, 2)
+    let pop = svg_fmt(r * 2.1, 2)
+    for f in plan.files {
+        out.push("<circle cx=\"")
+        svg_num(mut out, f.x, 1)
+        out.push("\" cy=\"")
+        svg_num(mut out, f.y, 1)
+        out.push("\" r=\"0\" fill=\"")
+        svg_hex(mut out, f.colour)
+        out.push("\">")
+        let k = SvgKeys {}
+        svg_key(mut k, 0.0, "0")
+        svg_key(mut k, f.born, "0")
+        svg_key(mut k, f.born + 0.006, pop)
+        svg_key(mut k, f.born + 0.028, full)
+        if f.died >= 0.0 {
+            svg_key(mut k, f.died, full)
+            svg_key(mut k, f.died + 0.02, "0")
+            svg_key_end(mut k, "0")
+        } else {
+            svg_key_end(mut k, full)
+        }
+        svg_animate(mut out, "r", k, tail)
+        out.push("</circle>\n")
+    }
+    out.push("</g>\n")
+}
+
+priv fn svg_beams(mut out: str, plan: SvgPlan, tail: str) {
+    let u = plan.unit
+    out.push("<g stroke-linecap=\"round\" stroke-width=\"")
+    svg_num(mut out, 1.1 * u, 2)
+    out.push("\">\n")
+    let ring = svg_fmt(7.0 * u, 2)
+    for b in plan.beams {
+        let f = plan.files[b.file]
+        let colour = plan.users[b.user].colour
+        out.push("<g opacity=\"0\">")
+        let k = SvgKeys {}
+        svg_key(mut k, 0.0, "0")
+        svg_key(mut k, b.at, "0")
+        svg_key(mut k, b.at + 0.003, ".9")
+        svg_key(mut k, b.at + 0.03, "0")
+        svg_key_end(mut k, "0")
+        svg_animate(mut out, "opacity", k, tail)
+        out.push("<line x1=\"")
+        svg_num(mut out, b.x, 1)
+        out.push("\" y1=\"")
+        svg_num(mut out, b.y, 1)
+        out.push("\" x2=\"")
+        svg_num(mut out, f.x, 1)
+        out.push("\" y2=\"")
+        svg_num(mut out, f.y, 1)
+        out.push("\" stroke=\"")
+        svg_hex(mut out, colour)
+        out.push("\"/><circle cx=\"")
+        svg_num(mut out, f.x, 1)
+        out.push("\" cy=\"")
+        svg_num(mut out, f.y, 1)
+        out.push("\" r=\"")
+        out.push(ring)
+        out.push("\" fill=\"none\" stroke=\"")
+        svg_hex(mut out, svg_mix(colour, 0xffffff, 0.35))
+        out.push("\" stroke-opacity=\".6\"/></g>\n")
+    }
+    out.push("</g>\n")
+}
+
+priv fn svg_users(mut out: str, plan: SvgPlan, s: Settings, tail: str) {
+    let u = plan.unit
+    let r = 7.5 * u * svg_clamp(s.user_scale, 0.2, 4.0)
+    let names = !svg_hidden(s, "usernames")
+    for ui in 0..plan.users.len() {
+        let user = plan.users[ui]
+        let pos = SvgKeys {}
+        let first: f64 = -1.0
+        let last: f64 = -1.0
+        let lx = 0.0
+        let ly = 0.0
+        for b in plan.beams {
+            if b.user != ui {
+                continue
+            }
+            last = b.at
+            if first >= 0.0 && b.x == lx && b.y == ly {
+                continue
+            }
+            let p = svg_fmt(b.x, 1)
+            p.push(" ")
+            p.push(svg_fmt(b.y, 1))
+            if first < 0.0 {
+                first = b.at
+                svg_key(mut pos, 0.0, p)
+            } else {
+                svg_key(mut pos, svg_max(b.at - 0.012, pos.last + 0.002), svg_xy(lx, ly))
+            }
+            svg_key(mut pos, b.at, p)
+            lx = b.x
+            ly = b.y
+        }
+        if first < 0.0 {
+            continue
+        }
+        svg_key_end(mut pos, svg_xy(lx, ly))
+        out.push("<g opacity=\"0\">")
+        out.push("<animateTransform attributeName=\"transform\" type=\"translate\" keyTimes=\"")
+        out.push(pos.times)
+        out.push("\" values=\"")
+        out.push(pos.values)
+        out.push("\" ")
+        out.push(tail)
+        let k = SvgKeys {}
+        svg_key(mut k, 0.0, "0")
+        svg_key(mut k, svg_max(first - 0.01, 0.0), "0")
+        svg_key(mut k, first, "1")
+        svg_key(mut k, last + 0.06, "1")
+        svg_key(mut k, last + 0.1, ".45")
+        svg_key_end(mut k, ".45")
+        svg_animate(mut out, "opacity", k, tail)
+        out.push("<circle r=\"")
+        svg_num(mut out, r * 1.9, 2)
+        out.push("\" fill=\"")
+        svg_hex(mut out, user.colour)
+        out.push("\" opacity=\".18\"/><circle r=\"")
+        svg_num(mut out, r, 2)
+        out.push("\" fill=\"")
+        svg_hex(mut out, svg_mix(user.colour, s.background_colour, 0.25))
+        out.push("\" stroke=\"")
+        svg_hex(mut out, svg_mix(user.colour, 0xffffff, 0.45))
+        out.push("\" stroke-width=\"")
+        svg_num(mut out, 1.2 * u, 2)
+        out.push("\"/><text y=\"")
+        svg_num(mut out, r * 0.36, 2)
+        out.push("\" text-anchor=\"middle\" font-size=\"")
+        svg_num(mut out, r, 2)
+        out.push("\" font-weight=\"700\" fill=\"")
+        svg_hex(mut out, s.background_colour)
+        out.push("\">")
+        svg_escape(mut out, svg_initial(user.name))
+        out.push("</text>")
+        if names {
+            let size = s.user_font_size * s.font_scale / plan.scale
+            out.push("<text y=\"")
+            svg_num(mut out, r + size * 1.15, 2)
+            out.push("\" text-anchor=\"middle\" font-size=\"")
+            svg_num(mut out, size, 2)
+            out.push("\" font-weight=\"600\" fill=\"")
+            svg_hex(mut out, svg_mix(user.colour, 0xffffff, 0.55))
+            out.push("\" stroke=\"")
+            svg_hex(mut out, s.background_colour)
+            out.push("\" stroke-width=\"")
+            svg_num(mut out, size * 0.28, 2)
+            out.push("\" paint-order=\"stroke\">")
+            svg_escape(mut out, user.name)
+            out.push("</text>")
+        }
+        out.push("</g>\n")
+    }
+}
+
+priv fn svg_dir_labels(mut out: str, plan: SvgPlan, s: Settings, tail: str) {
+    let picks = svg_top(plan.dirs.len(), SVG_MAX_DIR_LABELS) { i => if plan.dirs[i].depth >= 1 && plan.dirs[i].depth <= 2 { (plan.dirs[i].weight * 16.0).to_u64() / plan.dirs[i].depth } else { 0 } }
+    let size = s.dir_font_size * s.font_scale / plan.scale
+    out.push("<g font-size=\"")
+    svg_num(mut out, size, 2)
+    out.push("\" text-anchor=\"middle\" fill=\"")
+    svg_hex(mut out, s.dir_colour)
+    out.push("\" stroke=\"")
+    svg_hex(mut out, s.background_colour)
+    out.push("\" stroke-width=\"")
+    svg_num(mut out, size * 0.3, 2)
+    out.push("\" paint-order=\"stroke\">\n")
+    for i in picks {
+        let d = plan.dirs[i]
+        if d.depth == 0 || d.depth > 2 {
+            continue
+        }
+        out.push("<text x=\"")
+        svg_num(mut out, d.x, 1)
+        out.push("\" y=\"")
+        svg_num(mut out, d.y - size * 0.7, 1)
+        out.push("\" opacity=\"0\">")
+        let k = SvgKeys {}
+        svg_key(mut k, 0.0, "0")
+        svg_key(mut k, d.born, "0")
+        svg_key(mut k, d.born + 0.02, ".85")
+        if d.gone <= 1.0 {
+            svg_key(mut k, d.gone, ".85")
+            svg_key(mut k, d.gone + 0.02, "0")
+            svg_key_end(mut k, "0")
+        } else {
+            svg_key_end(mut k, ".85")
+        }
+        svg_animate(mut out, "opacity", k, tail)
+        svg_escape(mut out, d.name)
+        out.push("</text>\n")
+    }
+    out.push("</g>\n")
+}
+
+priv fn svg_file_labels(mut out: str, plan: SvgPlan, s: Settings, dur: f64, tail: str) {
+    let picks = svg_top(plan.files.len(), SVG_MAX_FILE_LABELS) { i => plan.files[i].touches }
+    let size = s.file_font_size * s.font_scale * 0.9 / plan.scale
+    let show = svg_clamp(s.filename_time / dur, 0.03, 0.15)
+    out.push("<g font-size=\"")
+    svg_num(mut out, size, 2)
+    out.push("\" fill=\"")
+    svg_hex(mut out, s.filename_colour)
+    out.push("\" stroke=\"")
+    svg_hex(mut out, s.background_colour)
+    out.push("\" stroke-width=\"")
+    svg_num(mut out, size * 0.28, 2)
+    out.push("\" paint-order=\"stroke\">\n")
+    for i in picks {
+        let f = plan.files[i]
+        out.push("<text x=\"")
+        svg_num(mut out, f.x + 5.0 * plan.unit, 1)
+        out.push("\" y=\"")
+        svg_num(mut out, f.y + size * 0.35, 1)
+        out.push("\" opacity=\"0\">")
+        let k = SvgKeys {}
+        svg_key(mut k, 0.0, "0")
+        svg_key(mut k, f.born, "0")
+        svg_key(mut k, f.born + 0.008, ".95")
+        svg_key(mut k, f.born + show, ".95")
+        svg_key(mut k, f.born + show + 0.02, "0")
+        svg_key_end(mut k, "0")
+        svg_animate(mut out, "opacity", k, tail)
+        svg_escape(mut out, f.name)
+        out.push("</text>\n")
+    }
+    out.push("</g>\n")
+}
+
+priv fn svg_dates(mut out: str, plan: SvgPlan, s: Settings, w: f64, tail: str) {
+    let span = plan.t1 - plan.t0
+    let n = plan.times.len()
+    let steps: u64 = if span <= 0 { 1 } else { svg_min_u64(svg_min_u64(SVG_MAX_DATES, (span / 86400 + 1).to_u64()), n) }
+    out.push("<g font-size=\"")
+    svg_num(mut out, s.font_size * s.font_scale, 1)
+    out.push("\" text-anchor=\"middle\" letter-spacing=\".04em\" fill=\"")
+    svg_hex(mut out, s.font_colour)
+    out.push("\">\n")
+    for j in 0..steps {
+        let t = plan.times[j * n / steps]
+        let a = if j == 0 { 0.0 } else { svg_frac(plan, j * n / steps) }
+        let b = if j + 1 == steps { SVG_GONE } else { svg_frac(plan, (j + 1) * n / steps) }
+        if b <= a {
+            continue
+        }
+        out.push("<text x=\"")
+        svg_num(mut out, w / 2.0, 1)
+        out.push("\" y=\"40\" opacity=\"0\"><animate attributeName=\"opacity\" calcMode=\"discrete\" keyTimes=\"")
+        if a <= 0.0 {
+            out.push("0;")
+            svg_num(mut out, b, 4)
+            out.push("\" values=\".9;0\" ")
+        } else {
+            out.push("0;")
+            svg_num(mut out, a, 4)
+            out.push(";")
+            svg_num(mut out, svg_max(b, a + SVG_STEP), 4)
+            out.push("\" values=\"0;.9;0\" ")
+        }
+        out.push(tail)
+        svg_escape(mut out, svg_date(t, s.date_format))
+        out.push("</text>\n")
+    }
+    out.push("</g>\n")
+}
+
+priv fn svg_progress(mut out: str, s: Settings, w: f64, hh: f64, tail: str) {
+    out.push("<rect x=\"0\" y=\"")
+    svg_num(mut out, hh - 3.0, 1)
+    out.push("\" height=\"3\" width=\"0\" fill=\"")
+    svg_hex(mut out, s.highlight_colour)
+    out.push("\" opacity=\".7\">")
+    let k = SvgKeys {}
+    let full = svg_fmt(w, 1)
+    svg_key(mut k, 0.0, "0")
+    svg_key(mut k, SVG_PLAY0, "0")
+    svg_key(mut k, SVG_PLAY0 + SVG_PLAY, full)
+    svg_key_end(mut k, full)
+    svg_animate(mut out, "width", k, tail)
+    out.push("</rect>\n")
+}
+
+/// An opacity animation that holds `full` and fades out at `at`.
+priv fn svg_fade(mut out: str, at: f64, full: str, tail: str) {
+    let k = SvgKeys {}
+    svg_key(mut k, 0.0, full)
+    svg_key(mut k, at, full)
+    svg_key(mut k, at + 0.03, "0")
+    svg_key_end(mut k, "0")
+    svg_animate(mut out, "opacity", k, tail)
+}
+
+priv fn svg_animate(mut out: str, attr: str, k: SvgKeys, tail: str) {
+    out.push("<animate attributeName=\"")
+    out.push(attr)
+    out.push("\" keyTimes=\"")
+    out.push(k.times)
+    out.push("\" values=\"")
+    out.push(k.values)
+    out.push("\" ")
+    out.push(tail)
+}
+
+/// Appends a key at `t`, nudged after the previous key so times stay strictly
+/// increasing; keys that would reach 1 are dropped in favour of the end key.
+priv fn svg_key(mut k: SvgKeys, t: f64, value: str) {
+    let at = if k.last < 0.0 { 0.0 } else { svg_max(t, k.last + SVG_STEP) }
+    if at > 1.0 - SVG_STEP {
+        return
+    }
+    if k.last >= 0.0 {
+        k.times.push(";")
+        k.values.push(";")
+    }
+    svg_num(mut k.times, at, 4)
+    k.values.push(value)
+    k.last = at
+}
+
+priv fn svg_key_end(mut k: SvgKeys, value: str) {
+    k.times.push(";1")
+    k.values.push(";")
+    k.values.push(value)
+    k.last = 1.0
+}
+
+// ---- Small pure helpers. ----
+
+priv fn svg_hidden(s: Settings, name: str) -> bool {
+    for item in s.hide {
+        for part in item.split(",") {
+            if part.trim() == name {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn svg_count(mut out: str, n: u64, one: str, many: str) {
+    let digits = ""
+    digits.push_u64(n)
+    let len = digits.len()
+    for i in 0..len {
+        if i > 0 && (len - i) % 3 == 0 {
+            out.push(",")
+        }
+        out.push(digits[i..i + 1])
+    }
+    out.push(" ")
+    out.push(if n == 1 { one } else { many })
+}
+
+priv fn svg_initial(name: str) -> str {
+    for part in name.split(" ") {
+        if !part.is_empty() {
+            let c = part.byte(0)
+            if c >= 'a' && c <= 'z' {
+                let at = (c - 'a').to_u64()
+                return "ABCDEFGHIJKLMNOPQRSTUVWXYZ"[at..at + 1]
+            }
+            let end = svg_char_end(part, 0)
+            let first = ""
+            first.push(part[0..end])
+            return first
+        }
+    }
+    "?"
+}
+
+priv fn svg_char_end(s: str, at: u64) -> u64 {
+    let end = at + 1
+    while end < s.len() && !s.is_char_boundary(end) {
+        end += 1
+    }
+    end
+}
+
+priv fn svg_xy(x: f64, y: f64) -> str {
+    let p = svg_fmt(x, 1)
+    p.push(" ")
+    p.push(svg_fmt(y, 1))
+    p
+}
+
+priv fn svg_fmt(x: f64, places: u64) -> str {
+    let out = ""
+    svg_num(mut out, x, places)
+    out
+}
+
+/// Appends `x` rounded to `places` decimals, trailing zeros dropped.
+priv fn svg_num(mut out: str, x: f64, places: u64) {
+    let scale: u64 = 1
+    for _ in 0..places {
+        scale *= 10
+    }
+    let neg = x < 0.0
+    let mag = if neg { 0.0 - x } else { x }
+    let v = (mag * scale.to_f64() + 0.5).to_u64()
+    if neg && v != 0 {
+        out.push("-")
+    }
+    out.push_u64(v / scale)
+    let frac = v % scale
+    if frac == 0 {
+        return
+    }
+    let digits = ""
+    digits.push_u64(frac)
+    out.push(".")
+    for _ in digits.len()..places {
+        out.push("0")
+    }
+    let end = digits.len()
+    while end > 1 && digits.byte(end - 1) == '0' {
+        end -= 1
+    }
+    out.push(digits[0..end])
+}
+
+priv fn svg_hex(mut out: str, colour: u32) {
+    let digits = "0123456789abcdef"
+    out.push("#")
+    for i in 0..6 {
+        let shift: u32 = (5 - i).to_u32() * 4
+        let nib = ((colour >> shift) & 15).to_u64()
+        out.push(digits[nib..nib + 1])
+    }
+}
+
+/// Escapes text for XML content and attributes and drops characters XML 1.0 forbids.
+priv fn svg_escape(mut out: str, s: str) {
+    let start: u64 = 0
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let rep = if c == '&' { "&amp;" } else if c == '<' { "&lt;" } else if c == '>' { "&gt;" } else if c == '"' { "&quot;" } else if c == '\'' { "&apos;" } else if c < 32 && c != '\t' && c != '\n' && c != '\r' { "" } else { "-" }
+        if rep != "-" {
+            out.push(s[start..i])
+            out.push(rep)
+            start = i + 1
+        }
+    }
+    out.push(s[start..s.len()])
+}
+
+@overflow(wrap)
+priv fn svg_hash(s: str, seed: u64) -> u64 {
+    let h: u64 = 0
+    for i in 0..s.len() {
+        h = h * seed + s.byte(i).to_u64() + 1
+    }
+    h ^= h >> 33
+    h *= 0xff51afd7ed558ccd
+    h ^= h >> 33
+    h *= 0xc4ceb9fe1a85ec53
+    h ^= h >> 33
+    h
+}
+
+priv fn svg_angle(s: str, seed: u64) -> f64 {
+    (svg_hash(s, seed) % 3600).to_f64() / 3600.0 * SVG_TAU
+}
+
+priv fn svg_file_colour(name: str, seed: u64) -> u32 {
+    let dot = name.len()
+    for i in 1..name.len() {
+        if name.byte(i) == '.' {
+            dot = i
+        }
+    }
+    if dot >= name.len() {
+        return 0xe6ecff
+    }
+    let h = svg_hash(name[dot + 1..name.len()], seed)
+    svg_hsl((h % 360).to_f64(), 0.72 + ((h >> 12) % 20).to_f64() / 100.0, 0.62 + ((h >> 20) % 10).to_f64() / 100.0)
+}
+
+priv fn svg_user_colour(name: str, seed: u64) -> u32 {
+    let h = svg_hash(name, seed)
+    svg_hsl((h % 360).to_f64(), 0.78, 0.66)
+}
+
+priv fn svg_hsl(hue: f64, sat: f64, light: f64) -> u32 {
+    let c = (1.0 - svg_abs(2.0 * light - 1.0)) * sat
+    let hp = hue / 60.0
+    let m2 = hp - 2.0 * (hp / 2.0).to_u64().to_f64()
+    let x = c * (1.0 - svg_abs(m2 - 1.0))
+    let m = light - c / 2.0
+    let sector = hp.to_u64()
+    let rgb: (f64, f64, f64) = if sector == 0 { (c, x, 0.0) } else if sector == 1 { (x, c, 0.0) } else if sector == 2 { (0.0, c, x) } else if sector == 3 { (0.0, x, c) } else if sector == 4 { (x, 0.0, c) } else { (c, 0.0, x) }
+    svg_rgb(rgb.0 + m, rgb.1 + m, rgb.2 + m)
+}
+
+priv fn svg_rgb(r: f64, g: f64, b: f64) -> u32 {
+    let rr = (svg_clamp(r, 0.0, 1.0) * 255.0 + 0.5).to_u32()
+    let gg = (svg_clamp(g, 0.0, 1.0) * 255.0 + 0.5).to_u32()
+    let bb = (svg_clamp(b, 0.0, 1.0) * 255.0 + 0.5).to_u32()
+    (rr << 16) | (gg << 8) | bb
+}
+
+/// Mixes `t` of colour `b` into colour `a`.
+priv fn svg_mix(a: u32, b: u32, t: f64) -> u32 {
+    let out: u32 = 0
+    for i in 0..3 {
+        let shift: u32 = (2 - i).to_u32() * 8
+        let x = ((a >> shift) & 255).to_f64()
+        let y = ((b >> shift) & 255).to_f64()
+        let v = (x + (y - x) * t + 0.5).to_u32()
+        out |= (if v > 255 { 255 } else { v }) << shift
+    }
+    out
+}
+
+/// Formats a Unix time (UTC) with the strftime subset %Y %y %m %d %e %H %M %S %B %b %A %a %j %%.
+priv fn svg_date(t: i64, format: str) -> str {
+    let days = if t >= 0 { t / 86400 } else { (t - 86399) / 86400 }
+    let secs = t - days * 86400
+    let z = days + 719468
+    let era = (if z >= 0 { z } else { z - 146096 }) / 146097
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let day = doy - (153 * mp + 2) / 5 + 1
+    let month = if mp < 10 { mp + 3 } else { mp - 9 }
+    let year = yoe + era * 400 + (if month <= 2 { 1 } else { 0 })
+    let weekday = ((days % 7) + 11) % 7
+    let months: Vec<str> = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
+    let weekdays: Vec<str> = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
+    let jan1 = svg_days_from_civil(year, 1, 1)
+    let out = ""
+    let i: u64 = 0
+    while i < format.len() {
+        let c = format.byte(i)
+        if c != '%' || i + 1 >= format.len() {
+            let end = svg_char_end(format, i)
+            out.push(format[i..end])
+            i = end
+            continue
+        }
+        let f = format.byte(i + 1)
+        i += 2
+        if f == 'Y' {
+            out.push_i64(year)
+        } else if f == 'y' {
+            svg_pad(mut out, ((year % 100) + 100) % 100, 2)
+        } else if f == 'm' {
+            svg_pad(mut out, month, 2)
+        } else if f == 'd' {
+            svg_pad(mut out, day, 2)
+        } else if f == 'e' {
+            out.push_i64(day)
+        } else if f == 'H' {
+            svg_pad(mut out, secs / 3600, 2)
+        } else if f == 'M' {
+            svg_pad(mut out, (secs / 60) % 60, 2)
+        } else if f == 'S' {
+            svg_pad(mut out, secs % 60, 2)
+        } else if f == 'B' {
+            out.push(months[(month - 1).to_u64()])
+        } else if f == 'b' {
+            out.push(months[(month - 1).to_u64()][0..3])
+        } else if f == 'A' {
+            out.push(weekdays[weekday.to_u64()])
+        } else if f == 'a' {
+            out.push(weekdays[weekday.to_u64()][0..3])
+        } else if f == 'j' {
+            svg_pad(mut out, days - jan1 + 1, 3)
+        } else if f == '%' {
+            out.push("%")
+        } else {
+            out.push("%")
+            i -= 1
+        }
+    }
+    out
+}
+
+priv fn svg_days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year }
+    let era = (if y >= 0 { y } else { y - 399 }) / 400
+    let yoe = y - era * 400
+    let mp = if month > 2 { month - 3 } else { month + 9 }
+    let doy = (153 * mp + 2) / 5 + day - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146097 + doe - 719468
+}
+
+priv fn svg_pad(mut out: str, n: i64, width: u64) {
+    let digits = ""
+    digits.push_i64(n)
+    for _ in digits.len()..width {
+        out.push("0")
+    }
+    out.push(digits)
+}
+
+priv fn svg_min(a: f64, b: f64) -> f64 {
+    if a < b { a } else { b }
+}
+
+priv fn svg_max(a: f64, b: f64) -> f64 {
+    if a > b { a } else { b }
+}
+
+priv fn svg_min_u64(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}
+
+priv fn svg_clamp(x: f64, lo: f64, hi: f64) -> f64 {
+    svg_min(svg_max(x, lo), hi)
+}
+
+priv fn svg_abs(x: f64) -> f64 {
+    if x < 0.0 { 0.0 - x } else { x }
+}

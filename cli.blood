@@ -1,0 +1,786 @@
+namespace bloodline
+
+@derive(Copy, Eq)
+priv enum Kind {
+    Flag
+    Value
+    List
+}
+
+/// Where an option lives in a config file. Command options never reach one.
+@derive(Copy, Eq)
+priv enum Section {
+    Command
+    Display
+    Gource
+}
+
+priv struct Opt {
+    name: str
+    short: str = ""
+    alias: str = ""
+    kind: Kind = .Value
+    section: Section = .Gource
+    arg: str = ""
+    help: str = ""
+    heading: str = ""
+}
+
+/// One option as given, with where it came from for error messages.
+priv struct Entry {
+    opt: u64
+    value: str
+    origin: str = ""
+}
+
+/// One `key=value` line of a config file.
+priv struct Line {
+    key: str
+    value: str
+    number: u64
+}
+
+priv const VERSION: str = "0.1.0"
+
+priv const HIDE: [str; 11] = ["bloom", "date", "dirnames", "files", "filenames", "mouse", "progress", "root", "tree", "users", "usernames"]
+
+priv const OPTIONS: [Opt; 109] = [
+    Opt { name: "help", short: "h", alias: "?", kind: .Flag, section: .Command, help: "Show this help", heading: "General" },
+    Opt { name: "extended-help", short: "H", kind: .Flag, section: .Command },
+    Opt { name: "version", kind: .Flag, section: .Command, help: "Show the version" },
+    Opt { name: "load-config", section: .Command, arg: "CONFIG_FILE", help: "Load a config file" },
+    Opt { name: "save-config", section: .Command, arg: "CONFIG_FILE", help: "Save the current options to a config file" },
+    Opt { name: "path", arg: "PATH", help: "Repository, log file, config file or '-' (STDIN)" },
+    Opt { name: "log-format", arg: "VCS", help: "Log format, eg git, svn, hg, bzr or custom" },
+    Opt { name: "log-command", section: .Command, arg: "VCS", help: "Print the log command for a VCS, eg git" },
+    Opt { name: "git-branch", arg: "BRANCH", help: "Read the git log of another branch" },
+    Opt { name: "survival", kind: .Flag, section: .Command, help: "Report how many baseline lines remain in Git" },
+    Opt { name: "output-custom-log", section: .Command, arg: "FILE", help: "Write a custom format log ('-' for STDOUT)" },
+    Opt { name: "viewport", short: "WIDTHxHEIGHT", section: .Display, arg: "WIDTHxHEIGHT", help: "Viewport size; add ! for a fixed window", heading: "Display" },
+    Opt { name: "fullscreen", short: "f", kind: .Flag, section: .Display, help: "Fullscreen" },
+    Opt { name: "windowed", short: "w", kind: .Flag, section: .Display, help: "Windowed" },
+    Opt { name: "screen", section: .Display, arg: "SCREEN", help: "Screen number to display on" },
+    Opt { name: "high-dpi", kind: .Flag, section: .Display, help: "Request a high DPI display" },
+    Opt { name: "window-position", section: .Display, arg: "XxY", help: "Initial window position" },
+    Opt { name: "frameless", kind: .Flag, section: .Display, help: "Frameless window" },
+    Opt { name: "transparent", kind: .Flag, section: .Display, help: "Transparent background" },
+    Opt { name: "multi-sampling", kind: .Flag, section: .Display, help: "Enable multi-sampling" },
+    Opt { name: "no-vsync", kind: .Flag, section: .Display, help: "Disable vsync" },
+    Opt { name: "output", section: .Display, arg: "FILE", help: "Render a .mp4 video, .png last frame or .svg", heading: "Output" },
+    Opt { name: "duration", arg: "SECONDS", help: "Fit the whole log into SECONDS of playback" },
+    Opt { name: "output-ppm-stream", short: "o", section: .Display, arg: "FILE", help: "Write a PPM image stream ('-' for STDOUT)" },
+    Opt { name: "output-framerate", short: "r", section: .Display, arg: "FPS", help: "Output framerate (25,30,60)" },
+    Opt { name: "start-date", arg: "DATE", help: "Start at 'YYYY-MM-DD hh:mm:ss +tz'", heading: "Time" },
+    Opt { name: "stop-date", arg: "DATE", help: "Stop at 'YYYY-MM-DD hh:mm:ss +tz'" },
+    Opt { name: "year", arg: "YYYY", help: "Show only one calendar year" },
+    Opt { name: "start-position", short: "p", arg: "POSITION", help: "Start at a position (0.0-1.0 or 'random')" },
+    Opt { name: "stop-position", arg: "POSITION", help: "Stop at a position (0.0-1.0)" },
+    Opt { name: "stop-at-time", short: "t", arg: "SECONDS", help: "Stop after a number of seconds" },
+    Opt { name: "stop-at-end", kind: .Flag, help: "Stop at the end of the log" },
+    Opt { name: "loop", kind: .Flag, help: "Loop back to the start at the end of the log" },
+    Opt { name: "loop-delay-seconds", arg: "SECONDS", help: "Seconds to wait before looping (default: 3)" },
+    Opt { name: "auto-skip-seconds", short: "a", arg: "SECONDS", help: "Skip ahead after SECONDS idle (default: 3)" },
+    Opt { name: "disable-auto-skip", kind: .Flag, help: "Disable auto skip" },
+    Opt { name: "seconds-per-day", short: "s", arg: "SECONDS", help: "Speed in seconds per day (default: 10)" },
+    Opt { name: "realtime", kind: .Flag, help: "Realtime playback speed" },
+    Opt { name: "no-time-travel", kind: .Flag, help: "Use the last commit time for commits in the past" },
+    Opt { name: "author-time", kind: .Flag, help: "Use author rather than committer timestamps" },
+    Opt { name: "time-scale", short: "c", arg: "SCALE", help: "Simulation time scale (default: 1.0)" },
+    Opt { name: "file-idle-time", short: "i", arg: "SECONDS", help: "Time files stay idle, 0 for no limit", heading: "Files" },
+    Opt { name: "file-idle-time-at-end", arg: "SECONDS", help: "Time files stay idle at the end (default: 0)" },
+    Opt { name: "max-files", arg: "NUMBER", help: "Max number of files, 0 for no limit" },
+    Opt { name: "max-file-lag", arg: "SECONDS", help: "Max time for a commit's files to show, -1: none" },
+    Opt { name: "file-extensions", kind: .Flag, help: "Show filename extensions only" },
+    Opt { name: "file-extension-fallback", kind: .Flag, help: "Use the filename when it has no extension" },
+    Opt { name: "filename-time", arg: "SECONDS", help: "Time filenames stay on screen (default: 4.0)" },
+    Opt { name: "file-filter", kind: .List, arg: "REGEX", help: "Ignore file paths matching REGEX" },
+    Opt { name: "file-show-filter", kind: .List, arg: "REGEX", help: "Show only file paths matching REGEX" },
+    Opt { name: "user-filter", kind: .List, arg: "REGEX", help: "Ignore usernames matching REGEX", heading: "Users" },
+    Opt { name: "user-show-filter", kind: .List, arg: "REGEX", help: "Show only usernames matching REGEX" },
+    Opt { name: "user-image-dir", arg: "DIRECTORY", help: "Directory of avatar images named after users" },
+    Opt { name: "default-user-image", arg: "IMAGE", help: "Default user image" },
+    Opt { name: "fixed-user-size", kind: .Flag, help: "Keep user images a fixed size" },
+    Opt { name: "colour-images", kind: .Flag, help: "Colourise user images" },
+    Opt { name: "user-friction", arg: "SECONDS", help: "Time users take to halt (default: 0.67)" },
+    Opt { name: "user-scale", arg: "SCALE", help: "Scale of user avatars (default: 1.0)" },
+    Opt { name: "max-user-speed", arg: "UNITS", help: "Max user speed per second (default: 500)" },
+    Opt { name: "follow-user", kind: .List, arg: "USER", help: "Have the camera follow USER" },
+    Opt { name: "highlight-user", kind: .List, arg: "USER", help: "Highlight the name of USER" },
+    Opt { name: "highlight-users", alias: "highlight-all-users", kind: .Flag, help: "Highlight the names of all users" },
+    Opt { name: "highlight-dirs", kind: .Flag, help: "Highlight the names of all directories" },
+    Opt { name: "background-colour", short: "b", alias: "background", arg: "FFFFFF", help: "Background colour in hex", heading: "Appearance" },
+    Opt { name: "background-image", arg: "IMAGE", help: "Background image" },
+    Opt { name: "logo", arg: "IMAGE", help: "Logo to show in the foreground" },
+    Opt { name: "logo-offset", arg: "XxY", help: "Offset of the logo" },
+    Opt { name: "title", arg: "TITLE", help: "Title" },
+    Opt { name: "font-file", arg: "FILE", help: "Font file (TTF, OTF or another FreeType format)" },
+    Opt { name: "font-scale", arg: "SCALE", help: "Scale all fonts (default: 1.0)" },
+    Opt { name: "font-size", arg: "SIZE", help: "Font size of the date and title" },
+    Opt { name: "file-font-size", arg: "SIZE", help: "Font size of filenames" },
+    Opt { name: "dir-font-size", arg: "SIZE", help: "Font size of directory names" },
+    Opt { name: "user-font-size", arg: "SIZE", help: "Font size of user names" },
+    Opt { name: "font-colour", arg: "FFFFFF", help: "Font colour of the date and title in hex" },
+    Opt { name: "highlight-colour", arg: "FFFFFF", help: "Font colour of highlighted users in hex" },
+    Opt { name: "selection-colour", arg: "FFFFFF", help: "Font colour of selected users and files" },
+    Opt { name: "filename-colour", arg: "FFFFFF", help: "Font colour of filenames" },
+    Opt { name: "dir-colour", arg: "FFFFFF", help: "Font colour of directories" },
+    Opt { name: "dir-name-depth", arg: "DEPTH", help: "Name directories down to DEPTH" },
+    Opt { name: "dir-name-position", arg: "FLOAT", help: "Directory name position on its edge (0.1-1.0)" },
+    Opt { name: "date-format", arg: "FORMAT", help: "Date format (strftime)" },
+    Opt { name: "key", kind: .Flag, help: "Show the file extension key" },
+    Opt { name: "elasticity", short: "e", arg: "FLOAT", help: "Elasticity of nodes" },
+    Opt { name: "bloom-multiplier", arg: "FLOAT", help: "Amount of bloom (default: 1.0)" },
+    Opt { name: "bloom-intensity", arg: "FLOAT", help: "Intensity of bloom (default: 0.75)" },
+    Opt { name: "hide", kind: .List, arg: "ELEMENTS", help: "Hide display elements (see ELEMENTS below)" },
+    Opt { name: "hide-bloom", alias: "disable-bloom", kind: .Flag },
+    Opt { name: "hide-date", kind: .Flag },
+    Opt { name: "hide-dirnames", kind: .Flag },
+    Opt { name: "hide-files", kind: .Flag },
+    Opt { name: "hide-filenames", kind: .Flag },
+    Opt { name: "hide-mouse", kind: .Flag },
+    Opt { name: "hide-progress", alias: "disable-progress", kind: .Flag },
+    Opt { name: "hide-root", kind: .Flag },
+    Opt { name: "hide-tree", kind: .Flag },
+    Opt { name: "hide-users", kind: .Flag },
+    Opt { name: "hide-usernames", kind: .Flag },
+    Opt { name: "camera-mode", arg: "MODE", help: "Camera mode (overview,track)", heading: "Camera" },
+    Opt { name: "crop", arg: "AXIS", help: "Crop the view on an axis (vertical,horizontal)" },
+    Opt { name: "padding", arg: "FLOAT", help: "Camera view padding (default: 1.1)" },
+    Opt { name: "disable-auto-rotate", kind: .Flag, help: "Disable automatic camera rotation" },
+    Opt { name: "disable-input", kind: .Flag, help: "Disable keyboard and mouse input" },
+    Opt { name: "hash-seed", arg: "SEED", help: "Seed of the colour hash function" },
+    Opt { name: "caption-file", arg: "FILE", help: "Caption file (timestamp|caption lines)", heading: "Captions" },
+    Opt { name: "caption-size", arg: "SIZE", help: "Caption font size" },
+    Opt { name: "caption-colour", arg: "FFFFFF", help: "Caption colour in hex" },
+    Opt { name: "caption-duration", arg: "SECONDS", help: "Caption duration (default: 10.0)" },
+    Opt { name: "caption-offset", arg: "X", help: "Caption horizontal offset, 0 to centre" },
+]
+
+/// Reads `args` (without the program name) and any config file they name into Settings.
+/// `--help` and `--version` stop reading and only set their flag. `--save-config FILE`
+/// writes FILE here; the caller then exits.
+pub fn options(args: Vec<str>) -> Settings needs { std.sys.Fs } fails { Problem } {
+    let s = Settings {}
+    let given: Vec<Entry> = []
+    let files: Vec<str> = []
+    let load = ""
+    let save = ""
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i].clone()
+        i += 1
+        if arg == "-" || !arg.starts_with("-") {
+            files.push(arg)
+            continue
+        }
+        let name = undash(arg)
+        if is_viewport(name) {
+            given.push(Entry { opt: find("viewport") ?? 0, value: name })
+            continue
+        }
+        let .Some(at) = find(name) else { fail Problem { message: "unknown option '$arg'" } }
+        let value = "true"
+        if OPTIONS[at].kind != .Flag {
+            if i >= args.len() { fail Problem { message: "missing value for '$arg'" } }
+            value = args[i].clone()
+            i += 1
+        }
+        let key = OPTIONS[at].name
+        if key == "help" || key == "extended-help" {
+            s.help = true
+            return s
+        }
+        if key == "version" {
+            s.version = true
+            return s
+        }
+        if key == "load-config" {
+            load = value
+        } else if key == "save-config" {
+            save = value
+        } else {
+            given.push(Entry { opt: at, value })
+        }
+    }
+    if load.is_empty() {
+        for k in 0..files.len() {
+            if is_config_name(files[k]) && (try config_lines(files[k])).is_ok() {
+                load = files.remove(k) ?? ""
+                break
+            }
+        }
+    }
+    let entries: Vec<Entry> = []
+    if !load.is_empty() {
+        entries = config_entries(load)?
+    }
+    for e in move given {
+        merge(mut entries, move e)
+    }
+    if files.len() > 0 {
+        merge(mut entries, Entry { opt: find("path") ?? 0, value: files[files.len() - 1].clone() })
+    }
+    for e in entries {
+        let name = OPTIONS[e.opt].name
+        if OPTIONS[e.opt].kind != .Flag && e.value.is_empty() {
+            fail Problem { message: "missing value for $name${e.origin}" }
+        }
+        apply(mut s, name, e.value) catch {
+            Problem { message } => fail Problem { message: "$message${e.origin}" }
+        }
+    }
+    settle(mut s)?
+    if !save.is_empty() {
+        std.sys.write_text(save, config_text(entries)) catch {
+            std.sys.IoError { .. } => fail Problem { message: "could not write config '$save'" }
+        }
+        s.save_config = save
+    }
+    s
+}
+
+/// The help text, one line per documented option.
+pub fn usage() -> str {
+    let column: u64 = 32
+    let out = "Bloodline $VERSION, a Gource-style source history visualiser\n"
+    out.push("Usage: bloodline [options] [path]\n")
+    for o in OPTIONS {
+        if !o.heading.is_empty() {
+            out.push("\n${o.heading}:\n")
+        }
+        if o.help.is_empty() {
+            continue
+        }
+        let flags = "  "
+        if o.short.is_empty() {
+            flags.push("    ")
+        } else {
+            flags.push("-${o.short}, ")
+        }
+        flags.push("--${o.name}")
+        if !o.arg.is_empty() {
+            flags.push(" ${o.arg}")
+        }
+        out.push(flags)
+        if flags.len() + 2 > column {
+            out.push("\n")
+            pad(mut out, column)
+        } else {
+            pad(mut out, column - flags.len())
+        }
+        out.push("${o.help}\n")
+    }
+    out.push("\nELEMENTS for --hide, comma separated:\n ")
+    for element in HIDE {
+        out.push(" $element")
+    }
+    out.push("\n")
+    out.push("\nPATH may be a version control directory, a log file, a config file or '-'\n")
+    out.push("to read a log from STDIN. Without one, bloodline reads the current directory.\n")
+    out
+}
+
+priv fn pad(mut out: str, n: u64) {
+    for _ in 0..n {
+        out.push(" ")
+    }
+}
+
+priv fn find(name: str) -> Option<u64> {
+    if name.is_empty() { return .None }
+    for k in 0..OPTIONS.len() {
+        let o = OPTIONS[k]
+        if o.name == name || o.short == name || o.alias == name { return .Some(k) }
+    }
+    .None
+}
+
+/// Gource accepts any number of leading dashes: `-s`, `--s` and `-seconds-per-day` all work.
+priv fn undash(arg: str) -> str {
+    let k: u64 = 0
+    while k < arg.len() && arg.byte(k) == '-' {
+        k += 1
+    }
+    arg[k..].clone()
+}
+
+/// A later single-valued option replaces an earlier one in place; list options add up.
+priv fn merge(mut entries: Vec<Entry>, move e: Entry) {
+    if OPTIONS[e.opt].kind != .List {
+        for k in 0..entries.len() {
+            if entries[k].opt == e.opt {
+                entries[k] = e
+                return
+            }
+        }
+    }
+    entries.push(e)
+}
+
+priv fn is_config_name(path: str) -> bool {
+    let p = std.text.ascii_lower_str(path)
+    (p.ends_with(".conf") && p.len() > 5) || (p.ends_with(".cfg") && p.len() > 4) || (p.ends_with(".ini") && p.len() > 4)
+}
+
+/// The `key=value` lines of the first [gource] and [display] sections. Lines before any
+/// header belong to [gource]; other sections and repeated sections are skipped.
+priv fn config_lines(path: str) -> Vec<Line> needs { std.sys.Fs } fails { Problem } {
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => fail Problem { message: "could not read config '$path'" }
+        std.Malformed { .. } => fail Problem { message: "config '$path' is not UTF-8 text" }
+    }
+    let lines: Vec<Line> = []
+    let seen: Vec<str> = []
+    let section = "gource"
+    let keep = true
+    let number: u64 = 0
+    for raw in text.lines() {
+        number += 1
+        let t = raw.trim()
+        if t.is_empty() || t.starts_with("#") { continue }
+        if t.starts_with("[") && t.ends_with("]") && t.len() > 2 {
+            section = t[1..t.len() - 1].trim()
+            keep = (section == "gource" || section == "display") && !seen.contains(section)
+            seen.push(section.clone())
+            continue
+        }
+        let eq = t.find("=") catch {
+            NotFound { .. } => fail Problem { message: "invalid line '$t' in $path line $number" }
+        }
+        let key = t[..eq].trim()
+        if key.is_empty() { fail Problem { message: "invalid line '$t' in $path line $number" } }
+        if keep {
+            if !seen.contains(section) {
+                seen.push(section.clone())
+            }
+            lines.push(Line { key, value: t[eq + 1..].trim(), number })
+        }
+    }
+    lines
+}
+
+priv fn config_entries(path: str) -> Vec<Entry> needs { std.sys.Fs } fails { Problem } {
+    let entries: Vec<Entry> = []
+    for l in config_lines(path)? {
+        let origin = " in $path line ${l.number}"
+        let .Some(at) = find(l.key) else { fail Problem { message: "unknown option '${l.key}'$origin" } }
+        let o = OPTIONS[at]
+        if o.section == .Command || o.name != l.key {
+            fail Problem { message: "'${l.key}' cannot be set in a config file$origin" }
+        }
+        if o.kind == .Flag {
+            let v = std.text.ascii_lower_str(l.value)
+            if v == "true" || v == "yes" || v == "on" || v == "1" {
+                entries.push(Entry { opt: at, value: "true", origin })
+            } else if v != "false" && v != "no" && v != "off" && v != "0" && !v.is_empty() {
+                fail Problem { message: "invalid ${l.key} value '${l.value}'$origin" }
+            }
+        } else {
+            entries.push(Entry { opt: at, value: l.value.clone(), origin })
+        }
+    }
+    entries
+}
+
+priv fn config_text(entries: Vec<Entry>) -> str {
+    let display = ""
+    let gource = ""
+    for e in entries {
+        let o = OPTIONS[e.opt]
+        if o.section == .Display {
+            display.push("${o.name}=${e.value}\n")
+        } else if o.section == .Gource {
+            gource.push("${o.name}=${e.value}\n")
+        }
+    }
+    let out = ""
+    if !display.is_empty() {
+        out.push("[display]\n$display\n")
+    }
+    out.push("[gource]\n$gource")
+    out
+}
+
+/// Gives option `name` its effect on `s`, checking `value` the way Gource 0.56 does.
+priv fn apply(mut s: Settings, name: str, value: str) needs { std.sys.Fs } fails { Problem } {
+    match name {
+        "path" => s.path = value.clone()
+        "log-format" => s.log_format = vcs(name, value, true)?
+        "log-command" => s.log_command = vcs(name, value, false)?
+        "git-branch" => {
+            check(is_branch(value), name, value, "not a branch name")?
+            s.git_branch = value.clone()
+        }
+        "output-custom-log" => s.output_custom_log = value.clone()
+        "survival" => s.survival = true
+        "viewport" => {
+            check(is_viewport(value), name, value, "use WIDTHxHEIGHT, optionally ending in !")?
+            let fixed = value.ends_with("!")
+            let size = if fixed { value[..value.len() - 1].clone() } else { value.clone() }
+            let p = std.text.split_once(size, "x") ?? std.text.Pair { before: "", after: "" }
+            s.width = (std.num.parse_u64(p.before) ?? 0).to_i32()
+            s.height = (std.num.parse_u64(p.after) ?? 0).to_i32()
+            s.fixed_window = fixed
+        }
+        "fullscreen" => s.fullscreen = true
+        "windowed" => s.fullscreen = false
+        "screen" => s.screen = whole(name, value, 0, 64)?.to_i32()
+        "high-dpi" => s.high_dpi = true
+        "window-position" => {
+            check(is_offset(value), name, value, "use XxY")?
+            s.window_position = value.clone()
+        }
+        "frameless" => s.frameless = true
+        "transparent" => s.transparent = true
+        "multi-sampling" => s.multi_sampling = true
+        "no-vsync" => s.no_vsync = true
+        "output" => {
+            let p = std.text.ascii_lower_str(value)
+            check(p.ends_with(".mp4") || p.ends_with(".png") || p.ends_with(".svg"), name, value, "use a .mp4, .png or .svg file")?
+            s.output = value.clone()
+        }
+        "duration" => s.duration = positive(name, value)?
+        "output-ppm-stream" => s.output_ppm_stream = value.clone()
+        "output-framerate" => {
+            let fps = whole(name, value, 1, 1000)?
+            check(fps == 25 || fps == 30 || fps == 60, name, value, "supported framerates are 25,30,60")?
+            s.output_framerate = fps.to_i32()
+        }
+        "start-date" => {
+            check(is_date(value), name, value, "use YYYY-MM-DD hh:mm:ss +tz")?
+            s.start_date = value.clone()
+        }
+        "stop-date" => {
+            check(is_date(value), name, value, "use YYYY-MM-DD hh:mm:ss +tz")?
+            s.stop_date = value.clone()
+        }
+        "year" => {
+            check(value.len() == 4 && is_digits(value), name, value, "use YYYY")?
+            let year = whole(name, value, 1000, 9998)?
+            s.start_date = "$value-01-01"
+            s.stop_date = "${year + 1}-01-01"
+        }
+        "start-position" => {
+            if value == "random" {
+                s.start_position = -1.0
+            } else {
+                let v = number(name, value)?
+                check(v > 0.0 && v < 1.0, name, value, "must be between 0.0 and 1.0, exclusive")?
+                s.start_position = v
+            }
+        }
+        "stop-position" => {
+            let v = number(name, value)?
+            check(v > 0.0 && v <= 1.0, name, value, "must be above 0.0 and at most 1.0")?
+            s.stop_position = v
+        }
+        "stop-at-time" => s.stop_at_time = positive(name, value)?
+        "stop-at-end" => s.stop_at_end = true
+        "loop" => s.looping = true
+        "loop-delay-seconds" => s.loop_delay_seconds = positive(name, value)?
+        "auto-skip-seconds" => s.auto_skip_seconds = positive(name, value)?
+        "disable-auto-skip" => s.auto_skip_seconds = -1.0
+        "seconds-per-day" => s.seconds_per_day = positive(name, value)?
+        "realtime" => s.realtime = true
+        "no-time-travel" => s.no_time_travel = true
+        "author-time" => s.author_time = true
+        "time-scale" => {
+            let v = number(name, value)?
+            check(v > 0.0 && v <= 4.0, name, value, "must be above 0.0 and at most 4.0")?
+            s.time_scale = v
+        }
+        "file-idle-time" => s.file_idle_time = at_least(name, value, 0.0)?
+        "file-idle-time-at-end" => s.file_idle_time_at_end = at_least(name, value, 0.0)?
+        "max-files" => s.max_files = whole(name, value, 0, std.u64.MAX)?
+        "max-file-lag" => {
+            let v = number(name, value)?
+            check(v != 0.0, name, value, "use -1 for no limit")?
+            s.max_file_lag = v
+        }
+        "file-extensions" => s.file_extensions = true
+        "file-extension-fallback" => s.file_extension_fallback = true
+        "filename-time" => s.filename_time = at_least(name, value, 2.0)?
+        "file-filter" => s.file_filter.push(value.clone())
+        "file-show-filter" => s.file_show_filter.push(value.clone())
+        "user-filter" => s.user_filter.push(value.clone())
+        "user-show-filter" => s.user_show_filter.push(value.clone())
+        "user-image-dir" => {
+            let kind = (try std.sys.Fs.stat(value)).ok()
+            check(kind is .Some(st) && st.kind == .Dir, name, value, "not a directory")?
+            s.user_image_dir = value.clone()
+        }
+        "default-user-image" => s.default_user_image = value.clone()
+        "fixed-user-size" => s.fixed_user_size = true
+        "colour-images" => s.colour_images = true
+        "user-friction" => s.user_friction = positive(name, value)?
+        "user-scale" => {
+            let v = number(name, value)?
+            check(v > 0.0 && v <= 100.0, name, value, "must be above 0.0 and at most 100.0")?
+            s.user_scale = v
+        }
+        "max-user-speed" => s.max_user_speed = positive(name, value)?
+        "follow-user" => s.follow_user.push(value.clone())
+        "highlight-user" => s.highlight_user.push(value.clone())
+        "highlight-users" => s.highlight_users = true
+        "highlight-dirs" => s.highlight_dirs = true
+        "background-colour" => s.background_colour = colour(name, value)?
+        "background-image" => s.background_image = value.clone()
+        "logo" => s.logo = value.clone()
+        "logo-offset" => {
+            check(is_offset(value), name, value, "use XxY")?
+            s.logo_offset = value.clone()
+        }
+        "title" => s.title = value.clone()
+        "font-file" => {
+            check(std.sys.Fs.exists(value) ?? false, name, value, "file not found")?
+            s.font_file = value.clone()
+        }
+        "font-scale" => {
+            let v = number(name, value)?
+            check(v >= 0.0 && v <= 10.0, name, value, "must be between 0.0 and 10.0")?
+            s.font_scale = v
+        }
+        "font-size" => s.font_size = font_size(name, value)?
+        "file-font-size" => s.file_font_size = font_size(name, value)?
+        "dir-font-size" => s.dir_font_size = font_size(name, value)?
+        "user-font-size" => s.user_font_size = font_size(name, value)?
+        "font-colour" => s.font_colour = colour(name, value)?
+        "highlight-colour" => s.highlight_colour = colour(name, value)?
+        "selection-colour" => s.selection_colour = colour(name, value)?
+        "filename-colour" => s.filename_colour = colour(name, value)?
+        "dir-colour" => s.dir_colour = colour(name, value)?
+        "dir-name-depth" => s.dir_name_depth = whole(name, value, 1, std.u64.MAX)?
+        "dir-name-position" => {
+            let v = number(name, value)?
+            check(v >= 0.1 && v <= 1.0, name, value, "must be between 0.1 and 1.0")?
+            s.dir_name_position = v
+        }
+        "date-format" => s.date_format = value.clone()
+        "key" => s.key = true
+        "elasticity" => s.elasticity = positive(name, value)?
+        "bloom-multiplier" => s.bloom_multiplier = positive(name, value)?
+        "bloom-intensity" => s.bloom_intensity = positive(name, value)?
+        "hide" => {
+            for part in value.split(",") {
+                let element = part.trim()
+                if element.is_empty() { continue }
+                check(is_element(element), name, value, "unknown element '$element'")?
+                hide(mut s, element)
+            }
+        }
+        "camera-mode" => {
+            check(value == "overview" || value == "track", name, value, "use overview or track")?
+            s.camera_mode = value.clone()
+        }
+        "crop" => {
+            check(value == "vertical" || value == "horizontal", name, value, "use vertical or horizontal")?
+            s.crop = value.clone()
+        }
+        "padding" => {
+            let v = number(name, value)?
+            check(v > 0.0 && v < 2.0, name, value, "must be between 0.0 and 2.0, exclusive")?
+            s.padding = v
+        }
+        "disable-auto-rotate" => s.disable_auto_rotate = true
+        "disable-input" => s.disable_input = true
+        "hash-seed" => s.hash_seed = whole(name, value, 0, std.u64.MAX)?
+        "caption-file" => {
+            check(std.sys.Fs.exists(value) ?? false, name, value, "file not found")?
+            s.caption_file = value.clone()
+        }
+        "caption-size" => s.caption_size = font_size(name, value)?
+        "caption-colour" => s.caption_colour = colour(name, value)?
+        "caption-duration" => s.caption_duration = positive(name, value)?
+        "caption-offset" => s.caption_offset = number(name, value)?
+        _ if name.starts_with("hide-") => hide(mut s, name[5..].clone())
+        _ => fail Problem { message: "option '$name' has no effect defined" }
+    }
+}
+
+/// Checks that hold across options once they are all applied.
+priv fn settle(mut s: Settings) needs { std.sys.Fs } fails { Problem } {
+    if s.hide.contains("mouse") {
+        hide(mut s, "progress")
+    }
+    if s.path.len() > 1 && (s.path.ends_with("/") || s.path.ends_with("\\")) {
+        s.path = s.path[..s.path.len() - 1].clone()
+    }
+    if s.path == "-" {
+        if s.log_format.is_empty() {
+            fail Problem { message: "log-format required when reading from STDIN" }
+        }
+    } else if s.path != "." && !(std.sys.Fs.exists(s.path) ?? false) {
+        fail Problem { message: "'${s.path}' does not appear to be a valid file or directory" }
+    }
+}
+
+priv fn is_element(t: str) -> bool {
+    for element in HIDE {
+        if element == t { return true }
+    }
+    false
+}
+
+priv fn hide(mut s: Settings, element: str) {
+    if !s.hide.contains(element) {
+        s.hide.push(element.clone())
+    }
+}
+
+priv fn check(ok: bool, name: str, value: str, rule: str) fails { Problem } {
+    if !ok {
+        fail Problem { message: "invalid $name value '$value': $rule" }
+    }
+}
+
+priv fn number(name: str, value: str) -> f64 fails { Problem } {
+    let .Some(v) = (try std.num.parse_f64(value)).ok() else {
+        fail Problem { message: "invalid $name value '$value': not a number" }
+    }
+    check(v - v == 0.0, name, value, "not a finite number")?
+    v
+}
+
+priv fn positive(name: str, value: str) -> f64 fails { Problem } {
+    let v = number(name, value)?
+    check(v > 0.0, name, value, "must be above 0")?
+    v
+}
+
+priv fn at_least(name: str, value: str, low: f64) -> f64 fails { Problem } {
+    let v = number(name, value)?
+    check(v >= low, name, value, "must be at least ${low}")?
+    v
+}
+
+priv fn font_size(name: str, value: str) -> f64 fails { Problem } {
+    let v = number(name, value)?
+    check(v >= 1.0 && v <= 100.0, name, value, "must be between 1 and 100")?
+    v
+}
+
+priv fn whole(name: str, value: str, low: u64, high: u64) -> u64 fails { Problem } {
+    let .Some(v) = (try std.num.parse_u64(value)).ok() else {
+        fail Problem { message: "invalid $name value '$value': not a whole number" }
+    }
+    check(is_digits(value) && v >= low && v <= high, name, value, "must be between $low and $high")?
+    v
+}
+
+priv fn colour(name: str, value: str) -> u32 fails { Problem } {
+    check(value.len() == 6, name, value, "use hex FFFFFF")?
+    let c: u32 = 0
+    for k in 0..6 {
+        let b = value.byte(k)
+        let d: u8 = if b >= '0' && b <= '9' {
+            b - '0'
+        } else if b >= 'a' && b <= 'f' {
+            b - 'a' + 10
+        } else if b >= 'A' && b <= 'F' {
+            b - 'A' + 10
+        } else {
+            fail Problem { message: "invalid $name value '$value': use hex FFFFFF" }
+        }
+        c = c * 16 + d.to_u32()
+    }
+    c
+}
+
+priv fn vcs(name: str, value: str, custom: bool) -> str fails { Problem } {
+    if value == "cvs" {
+        fail Problem { message: "invalid $name value 'cvs': use either 'cvs2cl' or 'cvs-exp'" }
+    }
+    let known = value == "git" || value == "svn" || value == "hg" || value == "bzr" || value == "cvs2cl" || value == "cvs-exp"
+    let extra = custom && (value == "custom" || value == "apache")
+    let formats = if custom { "git, svn, hg, bzr, cvs2cl, cvs-exp, apache or custom" } else { "git, svn, hg, bzr, cvs2cl or cvs-exp" }
+    check(known || extra, name, value, "use $formats")?
+    value.clone()
+}
+
+priv fn is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn is_digits(t: str) -> bool {
+    if t.is_empty() { return false }
+    for k in 0..t.len() {
+        if !is_digit(t.byte(k)) { return false }
+    }
+    true
+}
+
+/// `WIDTHxHEIGHT` or `WIDTHxHEIGHT!`, both sides positive.
+priv fn is_viewport(t: str) -> bool {
+    let size = if t.ends_with("!") { t[..t.len() - 1].clone() } else { t.clone() }
+    let .Some(p) = (try std.text.split_once(size, "x")).ok() else { return false }
+    if !is_digits(p.before) || !is_digits(p.after) || p.before.len() > 5 || p.after.len() > 5 { return false }
+    (std.num.parse_u64(p.before) ?? 0) > 0 && (std.num.parse_u64(p.after) ?? 0) > 0
+}
+
+/// `XxY` with optionally negative whole numbers.
+priv fn is_offset(t: str) -> bool {
+    let .Some(p) = (try std.text.split_once(t, "x")).ok() else { return false }
+    is_signed(p.before) && is_signed(p.after)
+}
+
+priv fn is_signed(t: str) -> bool {
+    if t.starts_with("-") { is_digits(t[1..]) } else { is_digits(t) }
+}
+
+/// Gource's branch rule: not starting with '-', only word characters and `/.,;_=+{}[]-`.
+priv fn is_branch(t: str) -> bool {
+    if t.is_empty() || t.starts_with("-") { return false }
+    for k in 0..t.len() {
+        let b = t.byte(k)
+        let word = is_digit(b) || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+        let mark = b == '/' || b == '.' || b == ',' || b == ';' || b == '=' || b == '+' || b == '{' || b == '}' || b == '[' || b == ']' || b == '-'
+        if !word && !mark { return false }
+    }
+    true
+}
+
+/// `YYYY-MM-DD`, then optionally `[T ]hh:mm[:ss[.fff]]`, then optionally ` `, `Z` or
+/// `+h[h][[:]mm]` (or `-`), as Gource 0.56 accepts.
+priv fn is_date(t: str) -> bool {
+    let n = t.len()
+    if n < 10 || !is_digits(t[0..4]) || t.byte(4) != '-' || !is_digits(t[5..7]) || t.byte(7) != '-' || !is_digits(t[8..10]) {
+        return false
+    }
+    if !in_range(t[5..7], 1, 12) || !in_range(t[8..10], 1, 31) { return false }
+    let i: u64 = 10
+    if i + 6 <= n && (t.byte(i) == 'T' || t.byte(i) == ' ') && is_digits(t[i + 1..i + 3]) && t.byte(i + 3) == ':' && is_digits(t[i + 4..i + 6]) {
+        if !in_range(t[i + 1..i + 3], 0, 23) || !in_range(t[i + 4..i + 6], 0, 59) { return false }
+        i += 6
+        if i + 3 <= n && t.byte(i) == ':' && is_digits(t[i + 1..i + 3]) {
+            if !in_range(t[i + 1..i + 3], 0, 60) { return false }
+            i += 3
+            if i < n && t.byte(i) == '.' {
+                i += 1
+                let start = i
+                while i < n && is_digit(t.byte(i)) {
+                    i += 1
+                }
+                if i == start { return false }
+            }
+        }
+    }
+    if i == n { return true }
+    if t.byte(i) == ' ' { i += 1 }
+    if i == n { return false }
+    if t.byte(i) == 'Z' { return i + 1 == n }
+    if t.byte(i) != '+' && t.byte(i) != '-' { return false }
+    i += 1
+    let start = i
+    while i < n && i < start + 2 && is_digit(t.byte(i)) {
+        i += 1
+    }
+    if i == start || !in_range(t[start..i], 0, 14) { return false }
+    if i == n { return true }
+    if t.byte(i) == ':' { i += 1 }
+    i + 2 == n && is_digits(t[i..n]) && in_range(t[i..n], 0, 59)
+}
+
+priv fn in_range(t: str, low: u64, high: u64) -> bool {
+    let v = std.num.parse_u64(t) ?? (high + 1)
+    v >= low && v <= high
+}

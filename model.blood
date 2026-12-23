@@ -1,0 +1,134 @@
+namespace bloodline
+
+pub struct Problem {
+    pub message: str
+}
+
+pub struct Settings {
+    pub path: str = "."
+    pub log_format: str = ""
+    pub log_command: str = ""
+    pub git_branch: str = ""
+    pub survival: bool = false
+    pub author_time: bool = false
+    pub no_time_travel: bool = false
+    pub start_date: str = ""
+    pub stop_date: str = ""
+    pub start_position: f64 = 0.0
+    pub stop_position: f64 = 1.0
+    pub stop_at_time: f64 = 0.0
+    pub stop_at_end: bool = false
+    pub looping: bool = false
+    pub loop_delay_seconds: f64 = 3.0
+    pub auto_skip_seconds: f64 = 3.0
+    pub seconds_per_day: f64 = 10.0
+    pub realtime: bool = false
+    pub time_scale: f64 = 1.0
+    pub duration: f64 = 0.0
+    pub file_idle_time: f64 = 0.0
+    pub file_idle_time_at_end: f64 = 0.0
+    pub elasticity: f64 = 0.0
+    pub max_files: u64 = 0
+    pub max_file_lag: f64 = 5.0
+    pub max_user_speed: f64 = 500.0
+    pub user_friction: f64 = 0.67
+    pub user_scale: f64 = 1.0
+    pub hash_seed: u64 = 31
+    pub file_filter: Vec<str> = []
+    pub file_show_filter: Vec<str> = []
+    pub user_filter: Vec<str> = []
+    pub user_show_filter: Vec<str> = []
+    pub width: i32 = 1280
+    pub height: i32 = 720
+    pub fixed_window: bool = false
+    pub screen: i32 = 0
+    pub high_dpi: bool = false
+    pub window_position: str = ""
+    pub frameless: bool = false
+    pub fullscreen: bool = false
+    pub transparent: bool = false
+    pub multi_sampling: bool = false
+    pub no_vsync: bool = false
+    pub background_colour: u32 = 0x0b1020
+    pub background_image: str = ""
+    pub logo: str = ""
+    pub logo_offset: str = "0x0"
+    pub title: str = ""
+    pub font_file: str = ""
+    pub font_scale: f64 = 1.0
+    pub font_size: f64 = 16.0
+    pub file_font_size: f64 = 14.0
+    pub dir_font_size: f64 = 14.0
+    pub user_font_size: f64 = 14.0
+    pub font_colour: u32 = 0xf3f6ff
+    pub key: bool = false
+    pub date_format: str = "%A, %d %B %Y"
+    pub follow_user: Vec<str> = []
+    pub highlight_dirs: bool = false
+    pub highlight_user: Vec<str> = []
+    pub highlight_users: bool = false
+    pub highlight_colour: u32 = 0xffda73
+    pub selection_colour: u32 = 0xffeb9c
+    pub filename_colour: u32 = 0xd1dced
+    pub dir_colour: u32 = 0x9fb6cf
+    pub dir_name_depth: u64 = 0
+    pub dir_name_position: f64 = 0.5
+    pub filename_time: f64 = 4.0
+    pub file_extensions: bool = false
+    pub file_extension_fallback: bool = false
+    pub user_image_dir: str = ""
+    pub default_user_image: str = ""
+    pub fixed_user_size: bool = false
+    pub colour_images: bool = false
+    pub crop: str = ""
+    pub padding: f64 = 1.1
+    pub bloom_multiplier: f64 = 1.0
+    pub bloom_intensity: f64 = 0.75
+    pub camera_mode: str = "overview"
+    pub disable_auto_rotate: bool = false
+    pub disable_input: bool = false
+    pub hide: Vec<str> = []
+    pub caption_file: str = ""
+    pub caption_size: f64 = 16.0
+    pub caption_colour: u32 = 0xffffff
+    pub caption_duration: f64 = 10.0
+    pub caption_offset: f64 = 0.0
+    pub output_custom_log: str = ""
+    pub output_ppm_stream: str = ""
+    pub output_framerate: i32 = 60
+    pub output: str = ""
+    pub save_config: str = ""
+    pub help: bool = false
+    pub version: bool = false
+}
+
+@derive(Copy, Eq)
+pub enum Action { Add, Modify, Delete }
+
+pub struct Change {
+    pub time: i64
+    pub user: str
+    pub action: Action
+    pub path: str
+    pub colour: Option<u32> = .None
+}
+
+pub struct Caption {
+    pub time: i64
+    pub text: str
+}
+
+pub struct History {
+    pub changes: Vec<Change> = []
+    pub captions: Vec<Caption> = []
+}
+
+pub extern service Math {
+    fn sin(x: f64) -> f64 = "sin"
+    fn cos(x: f64) -> f64 = "cos"
+    fn sqrt(x: f64) -> f64 = "sqrt"
+    fn exp(x: f64) -> f64 = "exp"
+    fn floor(x: f64) -> f64 = "floor"
+    fn atan2(y: f64, x: f64) -> f64 = "atan2"
+    fn pow(x: f64, y: f64) -> f64 = "pow"
+}

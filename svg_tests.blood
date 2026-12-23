@@ -1,0 +1,365 @@
+namespace bloodline
+
+priv fn svg_sample() -> History {
+    History { changes: [
+        Change { time: 1700000000, user: "Ada Lovelace", action: .Add, path: "README.md" }
+        Change { time: 1700000000, user: "Ada Lovelace", action: .Add, path: "src/main.blood" }
+        Change { time: 1700000000, user: "Ada Lovelace", action: .Add, path: "src/model/history.blood" }
+        Change { time: 1700086400, user: "bob", action: .Modify, path: "src/main.blood" }
+        Change { time: 1700172800, user: "bob", action: .Add, path: "docs/guide/intro.md" }
+        Change { time: 1700172800, user: "bob", action: .Add, path: "/assets/logo.svg", colour: .Some(0xff0000) }
+        Change { time: 1700259200, user: "Ada Lovelace", action: .Delete, path: "src/model/history.blood" }
+        Change { time: 1700345600, user: "eve", action: .Modify, path: "README.md" }
+    ] }
+}
+
+/// The empty string when `s` is one well-formed XML element (optionally after
+/// an XML declaration), else what is wrong and where.
+priv fn svg_check_xml(s: str) -> str {
+    let stack: Vec<str> = []
+    let roots: u64 = 0
+    let i: u64 = 0
+    let n = s.len()
+    while i < n {
+        let c = s.byte(i)
+        if c == '&' {
+            let semi = s.find_from(";", i) ?? n
+            let name: str = s[i + 1..svg_test_min(semi, n)]
+            let ok = semi < n && semi - i <= 8 && (name == "amp" || name == "lt" || name == "gt" || name == "quot" || name == "apos")
+            if !ok {
+                return "bad entity at $i"
+            }
+            i = semi + 1
+            continue
+        }
+        if c == '>' {
+            return "stray > at $i"
+        }
+        if c != '<' {
+            if stack.is_empty() && c != ' ' && c != '\n' && c != '\t' && c != '\r' {
+                return "text outside root at $i"
+            }
+            i += 1
+            continue
+        }
+        if i + 1 >= n {
+            return "dangling < at $i"
+        }
+        let next = s.byte(i + 1)
+        if next == '?' {
+            let end = s.find_from("?>", i) ?? n
+            if end >= n || i != 0 {
+                return "bad declaration at $i"
+            }
+            i = end + 2
+            continue
+        }
+        if next == '/' {
+            let end = s.find_from(">", i) ?? n
+            if end >= n {
+                return "unclosed end tag at $i"
+            }
+            let name: str = s[i + 2..end].trim()
+            if stack.is_empty() {
+                return "close $name with nothing open at $i"
+            }
+            let top = stack.pop() ?? ""
+            if top != name {
+                return "close $name but $top is open at $i"
+            }
+            i = end + 1
+            continue
+        }
+        let j = i + 1
+        while j < n && svg_test_name_byte(s.byte(j)) {
+            j += 1
+        }
+        if j == i + 1 {
+            return "bad tag name at $i"
+        }
+        let name: str = s[i + 1..j]
+        let closed = false
+        loop {
+            while j < n && (s.byte(j) == ' ' || s.byte(j) == '\n' || s.byte(j) == '\t') {
+                j += 1
+            }
+            if j >= n {
+                return "unclosed tag $name"
+            }
+            let b = s.byte(j)
+            if b == '>' {
+                j += 1
+                break
+            }
+            if b == '/' {
+                if j + 1 >= n || s.byte(j + 1) != '>' {
+                    return "bad / in $name at $j"
+                }
+                closed = true
+                j += 2
+                break
+            }
+            let a = j
+            while j < n && svg_test_name_byte(s.byte(j)) {
+                j += 1
+            }
+            if j == a || j + 1 >= n || s.byte(j) != '=' || s.byte(j + 1) != '"' {
+                return "bad attribute in $name at $j"
+            }
+            let end = s.find_from("\"", j + 2) ?? n
+            if end >= n {
+                return "unclosed attribute in $name at $j"
+            }
+            let value: str = s[j + 2..end]
+            if value.contains("<") {
+                return "raw < in attribute of $name at $j"
+            }
+            let bad = svg_check_entities(value)
+            if !bad.is_empty() {
+                return "attribute of $name: $bad"
+            }
+            j = end + 1
+        }
+        if stack.is_empty() {
+            roots += 1
+        }
+        if !closed {
+            stack.push(name.clone())
+        }
+        i = j
+    }
+    if !stack.is_empty() {
+        return "unclosed elements: ${stack.len()}"
+    }
+    if roots != 1 {
+        return "expected one root, found $roots"
+    }
+    ""
+}
+
+priv fn svg_check_entities(v: str) -> str {
+    let i: u64 = 0
+    while i < v.len() {
+        if v.byte(i) == '&' {
+            let semi = v.find_from(";", i) ?? v.len()
+            if semi >= v.len() {
+                return "bare & at $i"
+            }
+            let name: str = v[i + 1..semi]
+            if !(name == "amp" || name == "lt" || name == "gt" || name == "quot" || name == "apos") {
+                return "bad entity $name"
+            }
+            i = semi
+        }
+        i += 1
+    }
+    ""
+}
+
+priv fn svg_test_name_byte(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == ':' || c == '_'
+}
+
+priv fn svg_test_min(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}
+
+priv fn svg_count_of(s: str, needle: str) -> u64 {
+    let n: u64 = 0
+    let at: u64 = 0
+    loop {
+        let found = s.find_from(needle, at) ?? s.len()
+        if found >= s.len() {
+            break
+        }
+        n += 1
+        at = found + needle.len()
+    }
+    n
+}
+
+/// The empty string when every keyTimes list starts at 0, ends at 1, rises
+/// strictly and has as many entries as its values list.
+priv fn svg_check_keys(s: str) -> str {
+    let at: u64 = 0
+    loop {
+        let found = s.find_from("keyTimes=\"", at) ?? s.len()
+        if found >= s.len() {
+            break
+        }
+        let start = found + 10
+        let end = s.find_from("\"", start) ?? s.len()
+        let tseg = ""
+        tseg.push(s[start..end])
+        let times = tseg.split(";")
+        let vat = s.find_from("values=\"", end) ?? s.len()
+        let vend = s.find_from("\"", vat + 8) ?? s.len()
+        let vseg = ""
+        vseg.push(s[vat + 8..vend])
+        let values = vseg.split(";")
+        if times.len() != values.len() {
+            return "keyTimes/values length mismatch at $found"
+        }
+        let prev: f64 = -1.0
+        for t in times {
+            let v = std.num.parse_f64(t) ?? -9.0
+            if v <= prev || v > 1.0 {
+                return "keyTimes not increasing at $found: $t"
+            }
+            prev = v
+        }
+        let discrete = found >= 40 && s[found - 40..found].contains("calcMode=\"discrete\"")
+        if times[0] != "0" || (prev != 1.0 && !discrete) {
+            return "keyTimes must run 0..1 at $found"
+        }
+        at = vend
+    }
+    ""
+}
+
+test "svg output is well-formed XML with a synced loop" {
+    provide { Math } {
+        let s = animated_svg(svg_sample(), Settings { title: "Bloodline", duration: 7.5 })
+        assert svg_check_xml(s) == ""
+        assert svg_check_keys(s) == ""
+        assert s.starts_with("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"1280\" height=\"720\"")
+        assert svg_count_of(s, "dur=\"7.5s\" repeatCount=\"indefinite\"") == svg_count_of(s, "dur=\"")
+        assert svg_count_of(s, "dur=\"") > 20
+        assert s.contains(">Bloodline</text>")
+        assert s.contains("5 files · 3 contributors · 8 changes")
+    }
+}
+
+test "svg default duration is twenty seconds" {
+    provide { Math } {
+        let s = animated_svg(svg_sample(), Settings {})
+        assert svg_count_of(s, "dur=\"20s\"") == svg_count_of(s, "dur=\"")
+    }
+}
+
+test "svg draws the tree files users and beams" {
+    provide { Math } {
+        let s = animated_svg(svg_sample(), Settings {})
+        // root + src + src/model + docs + docs/guide + assets
+        assert svg_count_of(s, "<path pathLength=\"1\"") == 5
+        assert svg_count_of(s, "<line ") == 8
+        assert svg_count_of(s, "type=\"translate\"") == 4
+        assert s.contains(">Ada Lovelace</text>")
+        assert s.contains(">A</text>")
+        assert s.contains(">src</text>")
+        assert s.contains(">main.blood</text>")
+        assert s.contains("fill=\"#ff0000\"")
+        assert s.contains("fill=\"#0b1020\"")
+        assert s.contains("filter=\"url(#bl-bloom)\"")
+    }
+}
+
+test "svg escapes hostile text and never emits script" {
+    provide { Math } {
+        let h = History { changes: [
+            Change { time: 5, user: "<script>alert('x')</script>", action: .Add, path: "a&b/<i>\"q\".js" }
+            Change { time: 9, user: "ctl\u{1}name", action: .Modify, path: "a&b/x]]>.c" }
+        ] }
+        let s = animated_svg(h, Settings { title: "</svg><script>bad()</script>&" })
+        assert svg_check_xml(s) == ""
+        assert !s.contains("<script")
+        assert !s.contains("javascript:")
+        assert !s.contains(" onload")
+        assert !s.contains("<foreignObject")
+        assert s.contains("&lt;/svg&gt;&lt;script&gt;bad()&lt;/script&gt;&amp;")
+        assert s.contains("&lt;i&gt;&quot;q&quot;.js")
+        assert s.contains(">ctlname</text>")
+    }
+}
+
+test "svg empty history is still a valid image" {
+    provide { Math } {
+        let s = animated_svg(History {}, Settings { width: 640, height: 360 })
+        assert svg_check_xml(s) == ""
+        assert s.contains("No history to replay")
+        assert s.contains("viewBox=\"0 0 640 360\"")
+    }
+}
+
+test "svg one instant history plays without a time span" {
+    provide { Math } {
+        let h = History { changes: [Change { time: 42, user: "solo", action: .Add, path: "only.txt" }] }
+        let s = animated_svg(h, Settings {})
+        assert svg_check_xml(s) == ""
+        assert svg_check_keys(s) == ""
+        assert s.contains(">Thursday, 01 January 1970</text>")
+    }
+}
+
+test "svg hide drops display elements" {
+    provide { Math } {
+        let s = animated_svg(svg_sample(), Settings { hide: ["users,filenames", "date", "bloom", "tree", "dirnames", "progress"] })
+        assert svg_check_xml(s) == ""
+        assert svg_count_of(s, "<line ") == 0
+        assert svg_count_of(s, "type=\"translate\"") == 1
+        assert !s.contains("pathLength")
+        assert !s.contains("bl-bloom")
+        assert !s.contains(">main.blood</text>")
+        assert !s.contains("calcMode=\"discrete\"")
+        assert !s.contains(">src</text>")
+        assert !s.contains("attributeName=\"width\"")
+        let files = animated_svg(svg_sample(), Settings { hide: ["files"] })
+        assert !files.contains("fill=\"#ff0000\"")
+    }
+}
+
+test "svg stays bounded on a large log" {
+    provide { Math } {
+        let changes: Vec<Change> = []
+        for i in 0..24000 {
+            let k: u64 = (i * 7919) % 5000
+            let path = "pkg${k % 37}/mod${k % 11}/deep${k % 5}/a/b/c/d/e/f/g/file$k.${if k % 3 == 0 { "rs" } else { "md" }}"
+            let user = "dev${(i * 31) % 60}"
+            let action: Action = if i % 17 == 0 { .Delete } else if i < 5000 { .Add } else { .Modify }
+            changes.push(Change { time: 1500000000 + (i * 3600).to_i64(), user, action, path })
+        }
+        let s = animated_svg(History { changes }, Settings { title: "big" })
+        assert svg_check_xml(s) == ""
+        assert svg_check_keys(s) == ""
+        assert s.len() < 400000
+        assert svg_count_of(s, "<line ") <= 300
+        assert svg_count_of(s, "type=\"translate\"") <= 15
+        assert svg_count_of(s, "<path pathLength") < 220
+        assert s.contains("5,000 files · 60 contributors · 24,000 changes")
+    }
+}
+
+test "svg max files caps the replay" {
+    provide { Math } {
+        let s = animated_svg(svg_sample(), Settings { max_files: 2 })
+        assert svg_check_xml(s) == ""
+        assert svg_count_of(s, "<line ") == 4
+    }
+}
+
+test "svg colours are seeded hashes of the extension" {
+    assert svg_file_colour("a.rs", 31) == svg_file_colour("deep/b.rs", 31)
+    assert svg_file_colour("a.rs", 31) != svg_file_colour("a.rs", 97)
+    assert svg_file_colour("Makefile", 31) == 0xe6ecff
+    assert svg_file_colour(".gitignore", 31) == 0xe6ecff
+    assert svg_user_colour("ada", 31) == svg_user_colour("ada", 31)
+}
+
+test "svg dates follow the strftime subset in UTC" {
+    assert svg_date(0, "%A, %d %B %Y") == "Thursday, 01 January 1970"
+    assert svg_date(1700000000, "%Y-%m-%d %H:%M:%S %a %b %e %j %y %%") == "2023-11-14 22:13:20 Tue Nov 14 318 23 %"
+    assert svg_date(-86400, "%Y-%m-%d %A") == "1969-12-31 Wednesday"
+    assert svg_date(951782400, "%d %B %Y %A") == "29 February 2000 Tuesday"
+}
+
+test "svg numbers are short and exact" {
+    assert svg_fmt(0.0, 2) == "0"
+    assert svg_fmt(1.5, 2) == "1.5"
+    assert svg_fmt(-0.004, 2) == "0"
+    assert svg_fmt(-12.345, 2) == "-12.35"
+    assert svg_fmt(0.0123, 4) == "0.0123"
+    assert svg_fmt(3.0, 1) == "3"
+    let hex = ""
+    svg_hex(mut hex, 0x0b1020)
+    assert hex == "#0b1020"
+}

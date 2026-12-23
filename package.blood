@@ -1,0 +1,4 @@
+Package {
+    name: "bloodline"
+    ffi: Ffi { symbols: ["sin", "cos", "sqrt", "atan2", "exp", "pow", "floor"] }
+}

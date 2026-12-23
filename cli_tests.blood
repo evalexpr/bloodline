@@ -1,0 +1,340 @@
+namespace bloodline
+
+// Runs options() and answers its Problem message, or "" when it succeeds.
+priv fn problem(args: Vec<str>) -> str needs { std.sys.Fs } {
+    let _ = options(args) catch {
+        Problem { message } => return message.clone()
+    }
+    ""
+}
+
+// Files that options() checks for, in the in-memory filesystem each test provides.
+priv fn fixture() needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/repo/avatars")?
+    std.sys.write_text("/repo/font.ttf", "")?
+    std.sys.write_text("/repo/captions.txt", "1|hello\n")?
+    std.sys.write_text("/repo/project.log", "1|alice|A|/a\n")?
+}
+
+test "no arguments keeps the defaults" {
+    provide { std.sys.MemFs() } {
+        let s = options([])?
+        assert s.path == "."
+        assert s.seconds_per_day == 10.0
+        assert s.width == 1280 && s.height == 720
+        assert !s.help && !s.version && s.save_config == ""
+        assert s.hide.len() == 0
+    }
+}
+
+test "every Gource 0.56 README option parses" {
+    provide { std.sys.MemFs() } {
+        fixture()?
+        let cases: Vec<Vec<str>> = [
+            ["-1280x720"], ["-800x600!"], ["--viewport", "1024x768"], ["--screen", "1"], ["--high-dpi"],
+            ["--window-position", "10x-20"], ["--frameless"], ["-f"], ["--fullscreen"], ["-w"], ["--windowed"],
+            ["--transparent"], ["--start-date", "2012-06-30"], ["--stop-date", "2012-06-30 12:00:00 +12"],
+            ["-p", "0.5"], ["--start-position", "random"], ["--stop-position", "0.9"], ["-t", "30"],
+            ["--stop-at-time", "30"], ["--stop-at-end"], ["--loop"], ["--loop-delay-seconds", "2"],
+            ["-a", "1"], ["--auto-skip-seconds", "1"], ["-s", "0.5"], ["--seconds-per-day", "0.5"],
+            ["--realtime"], ["--no-time-travel"], ["--author-time"], ["-c", "2"], ["--time-scale", "2"],
+            ["-i", "5"], ["--file-idle-time", "5"], ["--file-idle-time-at-end", "5"], ["-e", "0.1"],
+            ["--elasticity", "0.1"], ["-b", "000000"], ["--background-colour", "102030"],
+            ["--background-image", "bg.png"], ["--logo", "logo.png"], ["--logo-offset", "20x20"],
+            ["--title", "Project"], ["--font-file", "/repo/font.ttf"], ["--font-scale", "1.5"],
+            ["--font-size", "20"], ["--file-font-size", "12"], ["--dir-font-size", "12"],
+            ["--user-font-size", "12"], ["--font-colour", "FFFFFF"], ["--key"], ["--date-format", "%Y"],
+            ["--log-command", "git"], ["--log-format", "git"], ["--git-branch", "feature/x"],
+            ["--follow-user", "alice"], ["--highlight-dirs"], ["--highlight-user", "bob"],
+            ["--highlight-users"], ["--highlight-colour", "FF0000"], ["--selection-colour", "00FF00"],
+            ["--filename-colour", "0000FF"], ["--dir-colour", "abcdef"], ["--dir-name-depth", "3"],
+            ["--dir-name-position", "0.75"], ["--filename-time", "2"], ["--file-extensions"],
+            ["--file-extension-fallback"], ["--file-filter", "\\.png$"], ["--file-show-filter", "src/"],
+            ["--user-filter", "bot"], ["--user-show-filter", "alice"], ["--user-image-dir", "/repo/avatars"],
+            ["--default-user-image", "me.png"], ["--fixed-user-size"], ["--colour-images"],
+            ["--crop", "vertical"], ["--padding", "1.5"], ["--multi-sampling"], ["--no-vsync"],
+            ["--bloom-multiplier", "1.2"], ["--bloom-intensity", "0.5"], ["--max-files", "0"],
+            ["--max-file-lag", "-1"], ["--max-user-speed", "100"], ["--user-friction", "0.5"],
+            ["--user-scale", "2"], ["--camera-mode", "track"], ["--disable-auto-rotate"],
+            ["--disable-input"], ["--hide", "mouse,progress"], ["--hash-seed", "7"],
+            ["--caption-file", "/repo/captions.txt"], ["--caption-size", "20"], ["--caption-colour", "FFFF00"],
+            ["--caption-duration", "5"], ["--caption-offset", "-40"], ["-o", "-"],
+            ["--output-ppm-stream", "out.ppm"], ["-r", "30"], ["--output-framerate", "25"],
+            ["--output-custom-log", "-"], ["--path", "/repo"], ["/repo/project.log"], ["-h"], ["--help"],
+            ["-H"],
+        ]
+        for args in cases {
+            let message = problem(args.clone())
+            assert message == ""
+        }
+    }
+}
+
+test "short forms set the same fields as long forms" {
+    provide { std.sys.MemFs() } {
+        let a = options(["-s", "2.5", "-a", "1", "-t", "9", "-i", "4", "-e", "0.3", "-c", "3", "-p", "0.25", "-b", "ff8000", "-r", "30", "-o", "-", "-f"])?
+        let b = options(["--seconds-per-day", "2.5", "--auto-skip-seconds", "1", "--stop-at-time", "9", "--file-idle-time", "4", "--elasticity", "0.3", "--time-scale", "3", "--start-position", "0.25", "--background-colour", "ff8000", "--output-framerate", "30", "--output-ppm-stream", "-", "--fullscreen"])?
+        assert a.seconds_per_day == 2.5 && b.seconds_per_day == 2.5
+        assert a.auto_skip_seconds == 1.0 && b.auto_skip_seconds == 1.0
+        assert a.stop_at_time == 9.0 && b.stop_at_time == 9.0
+        assert a.file_idle_time == 4.0 && b.file_idle_time == 4.0
+        assert a.elasticity == 0.3 && b.elasticity == 0.3
+        assert a.time_scale == 3.0 && b.time_scale == 3.0
+        assert a.start_position == 0.25 && b.start_position == 0.25
+        assert a.background_colour == 0xff8000 && b.background_colour == 0xff8000
+        assert a.output_framerate == 30 && b.output_framerate == 30
+        assert a.output_ppm_stream == "-" && b.output_ppm_stream == "-"
+        assert a.fullscreen && b.fullscreen
+        let c = options(["-seconds-per-day", "4", "--background", "010203", "--highlight-all-users"])?
+        assert c.seconds_per_day == 4.0
+        assert c.background_colour == 0x010203
+        assert c.highlight_users
+    }
+}
+
+test "viewport sizes and the fixed window mark" {
+    provide { std.sys.MemFs() } {
+        let a = options(["-1920x1080"])?
+        assert a.width == 1920 && a.height == 1080 && !a.fixed_window
+        let b = options(["-800x600!"])?
+        assert b.width == 800 && b.height == 600 && b.fixed_window
+        let c = options(["--viewport", "640x480!"])?
+        assert c.width == 640 && c.height == 480 && c.fixed_window
+        assert problem(["--viewport", "0x480"]).starts_with("invalid viewport value '0x480'")
+        assert problem(["--viewport", "640"]).starts_with("invalid viewport value")
+        let d = options(["-f", "-w"])?
+        assert !d.fullscreen
+    }
+}
+
+test "list options add up and hide splits on commas" {
+    provide { std.sys.MemFs() } {
+        let s = options(["--follow-user", "alice", "--follow-user", "bob", "--user-filter", "bot", "--user-filter", "ci", "--file-filter", "a", "--file-show-filter", "b", "--user-show-filter", "c", "--highlight-user", "d", "--highlight-user", "e", "--hide", "date,,users", "--hide", "filenames", "--hide-root", "--disable-bloom"])?
+        assert s.follow_user.len() == 2 && s.follow_user[0] == "alice" && s.follow_user[1] == "bob"
+        assert s.user_filter.len() == 2 && s.user_filter[1] == "ci"
+        assert s.file_filter.len() == 1 && s.file_show_filter.len() == 1 && s.user_show_filter.len() == 1
+        assert s.highlight_user.len() == 2
+        assert s.hide.len() == 5
+        assert s.hide.contains("date") && s.hide.contains("users") && s.hide.contains("filenames")
+        assert s.hide.contains("root") && s.hide.contains("bloom")
+        let m = options(["--hide", "mouse"])?
+        assert m.hide.contains("mouse") && m.hide.contains("progress")
+        assert problem(["--hide", "date,clock"]) == "invalid hide value 'date,clock': unknown element 'clock'"
+        let single = options(["--title", "one", "--title", "two"])?
+        assert single.title == "two"
+    }
+}
+
+test "values are checked like Gource 0.56" {
+    provide { std.sys.MemFs() } {
+        assert problem(["--seconds-per-day", "0"]) == "invalid seconds-per-day value '0': must be above 0"
+        assert problem(["-s", "nan"]) == "invalid seconds-per-day value 'nan': not a finite number"
+        assert problem(["-s", "fast"]) == "invalid seconds-per-day value 'fast': not a number"
+        assert problem(["--time-scale", "4.5"]).starts_with("invalid time-scale value '4.5'")
+        assert problem(["-p", "1.0"]).starts_with("invalid start-position value '1.0'")
+        assert problem(["-p", "0"]).starts_with("invalid start-position value '0'")
+        assert problem(["--stop-position", "1.5"]).starts_with("invalid stop-position value")
+        assert problem(["-b", "12345"]) == "invalid background-colour value '12345': use hex FFFFFF"
+        assert problem(["--font-colour", "GGGGGG"]) == "invalid font-colour value 'GGGGGG': use hex FFFFFF"
+        assert problem(["-r", "24"]) == "invalid output-framerate value '24': supported framerates are 25,30,60"
+        assert problem(["--camera-mode", "orbit"]).starts_with("invalid camera-mode value")
+        assert problem(["--crop", "diagonal"]).starts_with("invalid crop value")
+        assert problem(["--log-format", "cvs"]) == "invalid log-format value 'cvs': use either 'cvs2cl' or 'cvs-exp'"
+        assert problem(["--log-command", "custom"]).starts_with("invalid log-command value")
+        assert problem(["--git-branch", "-x"]).starts_with("invalid git-branch value")
+        assert problem(["--git-branch", "a b"]).starts_with("invalid git-branch value")
+        assert problem(["--filename-time", "1.5"]) == "invalid filename-time value '1.5': must be at least 2.0"
+        assert problem(["--font-size", "101"]).starts_with("invalid font-size value")
+        assert problem(["--padding", "2"]).starts_with("invalid padding value")
+        assert problem(["--max-file-lag", "0"]) == "invalid max-file-lag value '0': use -1 for no limit"
+        assert problem(["--max-files", "-1"]).starts_with("invalid max-files value")
+        assert problem(["--dir-name-depth", "0"]).starts_with("invalid dir-name-depth value")
+        assert problem(["--dir-name-position", "0.05"]).starts_with("invalid dir-name-position value")
+        assert problem(["--user-scale", "101"]).starts_with("invalid user-scale value")
+        assert problem(["--font-file", "/missing.ttf"]) == "invalid font-file value '/missing.ttf': file not found"
+        assert problem(["--caption-file", "/missing.txt"]).starts_with("invalid caption-file value")
+        assert problem(["--user-image-dir", "/missing"]) == "invalid user-image-dir value '/missing': not a directory"
+        assert problem(["--window-position", "10,20"]).starts_with("invalid window-position value")
+        assert problem(["--logo-offset", "x"]).starts_with("invalid logo-offset value")
+        assert problem(["--title", ""]) == "missing value for title"
+        assert problem(["--title"]) == "missing value for '--title'"
+        assert problem(["--frobnicate"]) == "unknown option '--frobnicate'"
+        assert problem(["--"]) == "unknown option '--'"
+    }
+}
+
+test "start-position random is the -1 sentinel" {
+    provide { std.sys.MemFs() } {
+        let s = options(["-p", "random"])?
+        assert s.start_position == -1.0
+        let skip = options(["--disable-auto-skip"])?
+        assert skip.auto_skip_seconds == -1.0
+    }
+}
+
+test "dates follow the Gource 0.56 formats" {
+    provide { std.sys.MemFs() } {
+        let good: Vec<str> = [
+            "2021-11-01", "2021-11-01Z", "2021-11-01+0", "2021-11-01+13", "2021-11-01 +13", "2021-11-01+5:30",
+            "2021-11-01 12:01", "2021-11-01 12:01Z", "2021-11-01 12:01+13", "2021-11-01 12:01 +13",
+            "2021-11-01 12:01:59", "2021-11-01T12:01:59.123", "2021-11-01 12:01:59+5:30", "2021-11-01T12:01:59Z",
+            "2021-11-01T12:01:59.123+5:30", "2012-06-30 12:00:00 +12", "2012-06-30 12:00:00 -0430",
+        ]
+        for d in good {
+            let s = options(["--start-date", d.clone(), "--stop-date", d.clone()])?
+            assert s.start_date == d && s.stop_date == d
+        }
+        let bad: Vec<str> = ["2021-13-01", "2021-11-32", "21-11-01", "2021/11/01", "2021-11-01 25:00", "2021-11-01 12", "2021-11-01T12:01:59.", "2021-11-01 ", "2021-11-01+", "2021-11-01+5:3", "yesterday"]
+        for d in bad {
+            assert problem(["--start-date", d.clone()]).starts_with("invalid start-date value")
+        }
+    }
+}
+
+test "help and version stop reading arguments" {
+    provide { std.sys.MemFs() } {
+        let h = options(["--help", "--frobnicate"])?
+        assert h.help
+        let q = options(["-?"])?
+        assert q.help
+        let v = options(["--version", "-s", "0"])?
+        assert v.version && !v.help
+        assert problem(["--frobnicate", "--help"]) == "unknown option '--frobnicate'"
+    }
+}
+
+test "bloodline extras: output, duration, year" {
+    provide { std.sys.MemFs() } {
+        let a = options(["--output", "out.mp4", "--duration", "60"])?
+        assert a.output == "out.mp4" && a.duration == 60.0
+        let b = options(["--output", "frame.PNG"])?
+        assert b.output == "frame.PNG"
+        let c = options(["--output", "tree.svg"])?
+        assert c.output == "tree.svg"
+        assert problem(["--output", "out.gif"]) == "invalid output value 'out.gif': use a .mp4, .png or .svg file"
+        assert problem(["--duration", "0"]).starts_with("invalid duration value")
+        let y = options(["--year", "2020"])?
+        assert y.start_date == "2020-01-01" && y.stop_date == "2021-01-01"
+        assert problem(["--year", "20"]).starts_with("invalid year value")
+    }
+}
+
+test "path is the last positional and is checked" {
+    provide { std.sys.MemFs() } {
+        fixture()?
+        let s = options(["/elsewhere", "/repo/"])?
+        assert s.path == "/repo"
+        let p = options(["--path", "/repo/project.log"])?
+        assert p.path == "/repo/project.log"
+        let both = options(["--path", "/missing", "/repo"])?
+        assert both.path == "/repo"
+        assert problem(["/missing"]) == "'/missing' does not appear to be a valid file or directory"
+        assert problem(["-"]) == "log-format required when reading from STDIN"
+        let stdin = options(["--log-format", "custom", "-"])?
+        assert stdin.path == "-" && stdin.log_format == "custom"
+    }
+}
+
+test "a config file sets options and the command line wins" {
+    provide { std.sys.MemFs() } {
+        fixture()?
+        let text = """
+            # a Gource config
+            [display]
+            viewport=1024x768!
+            fullscreen=true
+
+            [gource]
+            seconds-per-day = 0.5
+            title=From config
+            follow-user=alice
+            hide=date
+            key=false
+            loop=yes
+            path=/repo
+
+            [gource]
+            title=Second section is ignored
+
+            [other]
+            title=Other sections are ignored
+            """
+        std.sys.write_text("/repo/view.conf", text)?
+        let s = options(["--load-config", "/repo/view.conf", "--title", "From CLI", "--follow-user", "bob"])?
+        assert s.width == 1024 && s.height == 768 && s.fixed_window && s.fullscreen
+        assert s.seconds_per_day == 0.5
+        assert s.title == "From CLI"
+        assert s.follow_user.len() == 2 && s.follow_user[0] == "alice" && s.follow_user[1] == "bob"
+        assert s.hide.len() == 1 && s.hide[0] == "date"
+        assert !s.key && s.looping
+        assert s.path == "/repo"
+        let positional = options(["/repo/view.conf"])?
+        assert positional.title == "From config" && positional.path == "/repo"
+    }
+}
+
+test "config file mistakes name the file and line" {
+    provide { std.sys.MemFs() } {
+        fixture()?
+        std.sys.write_text("/bad-key.conf", "[gource]\nseconds-per-day=1\nwarp=9\n")?
+        assert problem(["--load-config", "/bad-key.conf"]) == "unknown option 'warp' in /bad-key.conf line 3"
+        std.sys.write_text("/bad-value.conf", "seconds-per-day=0\n")?
+        assert problem(["--load-config", "/bad-value.conf"]) == "invalid seconds-per-day value '0': must be above 0 in /bad-value.conf line 1"
+        std.sys.write_text("/bad-line.conf", "[gource]\njust words\n")?
+        assert problem(["--load-config", "/bad-line.conf"]) == "invalid line 'just words' in /bad-line.conf line 2"
+        std.sys.write_text("/command.conf", "save-config=/x.conf\n")?
+        assert problem(["--load-config", "/command.conf"]) == "'save-config' cannot be set in a config file in /command.conf line 1"
+        std.sys.write_text("/short.conf", "s=2\n")?
+        assert problem(["--load-config", "/short.conf"]) == "'s' cannot be set in a config file in /short.conf line 1"
+        std.sys.write_text("/flag.conf", "key=maybe\n")?
+        assert problem(["--load-config", "/flag.conf"]) == "invalid key value 'maybe' in /flag.conf line 1"
+        assert problem(["--load-config", "/none.conf"]) == "could not read config '/none.conf'"
+        std.sys.write_text("/repo/log.ini", "1|alice|A|/a\n")?
+        assert problem(["/repo/log.ini"]) == ""
+    }
+}
+
+test "save-config writes a file that loads back the same" {
+    provide { std.sys.MemFs() } {
+        fixture()?
+        let saved = options(["--save-config", "/saved.conf", "-800x600!", "-s", "2", "--hide", "date,mouse", "--follow-user", "alice", "--follow-user", "bob", "--title", "Saved", "--key", "--year", "2019", "--output", "out.mp4", "--output-custom-log", "-", "/repo"])?
+        assert saved.save_config == "/saved.conf"
+        let text = std.sys.Fs.read_text("/saved.conf")?
+        assert text == "[display]\nviewport=800x600!\noutput=out.mp4\n\n[gource]\nseconds-per-day=2\nhide=date,mouse\nfollow-user=alice\nfollow-user=bob\ntitle=Saved\nkey=true\nyear=2019\npath=/repo\n"
+        let back = options(["--load-config", "/saved.conf"])?
+        assert back.width == 800 && back.height == 600 && back.fixed_window
+        assert back.seconds_per_day == 2.0
+        assert back.hide.len() == 3 && back.hide.contains("progress")
+        assert back.follow_user.len() == 2
+        assert back.title == "Saved" && back.key
+        assert back.start_date == "2019-01-01" && back.stop_date == "2020-01-01"
+        assert back.output == "out.mp4" && back.path == "/repo"
+        assert back.save_config == "" && back.output_custom_log == ""
+        assert problem(["--save-config", "/no/such/dir/x.conf"]) == "could not write config '/no/such/dir/x.conf'"
+    }
+}
+
+test "usage documents every visible option" {
+    let text = usage()
+    assert text.starts_with("Bloodline 0.1.0")
+    assert text.contains("  -s, --seconds-per-day SECONDS")
+    assert text.contains("  -WIDTHxHEIGHT, --viewport WIDTHxHEIGHT\n")
+    assert text.contains("ELEMENTS for --hide, comma separated:\n  bloom date dirnames files filenames mouse progress root tree users usernames\n")
+    for o in OPTIONS {
+        if o.help.is_empty() {
+            assert !text.contains("--${o.name} ") && !text.contains("--${o.name}\n")
+        } else {
+            assert text.contains("--${o.name}")
+        }
+    }
+    for line in text.lines() {
+        assert line.len() <= 80
+    }
+}
+
+test "request line survival on a specific branch" {
+    provide { std.sys.MemFs() } {
+        let s = options(["--survival", "--git-branch", "early"]) ?? Settings {}
+        assert s.survival && s.git_branch == "early"
+    }
+}
