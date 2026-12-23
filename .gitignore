@@ -1,0 +1,8 @@
+/.blood/
+/bloodline
+/out/
+*.ppm
+*.mp4
+*.png
+__pycache__/
+.ruff_cache/
