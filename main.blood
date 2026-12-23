@@ -83,7 +83,7 @@ priv fn output(path: str, text: str) needs { std.sys.Stdio, std.sys.Fs } fails {
     if path == "-" { std.sys.Stdio.write_out(text)? } else { std.sys.write_text(path, text)? }
 }
 
-priv fn run(args: Vec<str>) needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, Canvas, Math } fails { Problem, std.sys.IoError } {
+priv fn run(args: Vec<str>) needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, Canvas, Math, Pcre } fails { Problem, std.sys.IoError } {
     let s = options(args)?
     if s.help { output("-", usage())?; return }
     if s.version { output("-", "Bloodline $VERSION\n")?; return }
@@ -107,7 +107,7 @@ priv fn run(args: Vec<str>) needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.Unsafe, Native, Math } {
+    provide { std.sys.Host, std.Unsafe, Native, Math, Pcre } {
         std.sys.Process.ignore_sigpipe()
         try {
             provide { LiveCanvas } { run(std.os.args())? }

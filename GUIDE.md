@@ -9,13 +9,13 @@ Install [Blood 0.0.19](https://github.com/anomalyco/blood/releases/tag/v0.0.19) 
 On Apple Silicon with macOS 15 or later:
 
 ```sh
-brew install pkgconf sdl2-compat cairo freetype jpeg-turbo ffmpeg
+brew install pkgconf sdl2-compat cairo freetype jpeg-turbo pcre2 ffmpeg
 ```
 
 On Ubuntu 24.04 with an x86-64-v3 CPU:
 
 ```sh
-sudo apt-get install clang make pkg-config libsdl2-dev libcairo2-dev libfreetype6-dev libturbojpeg0-dev fonts-dejavu-core ffmpeg
+sudo apt-get install clang make pkg-config libsdl2-dev libcairo2-dev libfreetype6-dev libturbojpeg0-dev libpcre2-dev fonts-dejavu-core ffmpeg
 ```
 
 Build the executable and replay the current repository. MP4 export and the test suite need FFmpeg.
@@ -38,6 +38,8 @@ cat changes.history | ./bloodline --log-format custom -
 ```
 
 Green beams show additions, amber beams show edits, and red beams show deletions. File colours depend on the extension. Use `--key` to show the legend. Run `./bloodline -H` for all options.
+
+File and user filters use PCRE2. For example, `--file-show-filter '^src/(?!vendor/)'` keeps files under `src/` except those in `src/vendor/`. A file or user must match every show filter and none of the hide filters. Patterns match bytes by default. Start a pattern with `(*UTF)` to match UTF-8 characters.
 
 | Control | Action |
 | --- | --- |
@@ -115,7 +117,7 @@ The suite checks the effects of **88 of 91** documented long options. Many visua
 
 Direct comparisons cover Git, Mercurial, Bazaar, Subversion, cvs2cl and custom log fixtures, file and user filters, start and stop dates, and a solid background frame with the scene hidden. Only Git was tested with a live repository.
 
-- Standard input is buffered until EOF. Filters support a subset of PCRE without lookarounds or backreferences.
+- Bloodline buffers standard input until EOF. When a user filter excludes a commit in piped input, Bloodline continues to export later matches. Gource 0.56 can stop at that commit.
 - Bloodline reads the first `[display]` and `[gource]` sections of a config. There is no multi-section playlist.
 - `--stop-date` sets the exact cutoff for playback. As in Gource, `--output-custom-log` keeps later rows from a saved log or standard input. For a Git repository, it passes a date to `git log --until` and rounds a time after midnight up to the next day. Check the last exported timestamp before sharing a log.
 - `--stop-at-time` ends at the requested time, while Gource can keep drawing until contributors fade.

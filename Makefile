@@ -1,5 +1,5 @@
 BLOOD ?= blood
-NATIVE = sdl2 cairo freetype2 libturbojpeg
+NATIVE = sdl2 cairo freetype2 libturbojpeg libpcre2-8
 
 .PHONY: build test check verify window-test
 build:

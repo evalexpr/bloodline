@@ -131,3 +131,14 @@ priv extern service Native {
     fn jpeg_read(handle: u64, bytes: [u8], dst: std.ffi.MutPtr<u32>, width: i32, pitch: i32, height: i32, format: i32, flags: i32) -> i32 = "tjDecompress2"
     fn jpeg_close(handle: u64) -> i32 = "tjDestroy"
 }
+
+// libpcre2-8, the library Gource's filters use. Slices pass as (pointer, length),
+// so patterns and subjects are matched as raw bytes.
+priv extern service Pcre {
+    fn compile(pattern: [u8], options: u32, mut error: i32, mut offset: u64, context: u64) -> u64 = "pcre2_compile_8"
+    fn free_code(code: u64) = "pcre2_code_free_8"
+    fn match_data(code: u64, context: u64) -> u64 = "pcre2_match_data_create_from_pattern_8"
+    fn free_match_data(data: u64) = "pcre2_match_data_free_8"
+    fn exec(code: u64, subject: [u8], start: u64, options: u32, data: u64, context: u64) -> i32 = "pcre2_match_8"
+    fn message(error: i32, mut buffer: [u8]) -> i32 = "pcre2_get_error_message_8"
+}

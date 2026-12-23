@@ -210,6 +210,14 @@ def check(directory, reference):
         ("file-show-filter", r"\.blood$", [r for r in rows if b".blood" in r]),
         ("user-filter", "^Ada$", lin),
         ("user-show-filter", "^Ada$", ada),
+        ("file-filter", r"^(?!src/)", [r for r in rows if b"|/src/" in r]),
+        (
+            "file-show-filter",
+            r"(?<=src/)main\.blood$",
+            [r for r in rows if b"/src/main." in r],
+        ),
+        ("user-filter", r"(?i)^(a)d\1$", lin),
+        ("user-show-filter", r"(?i)^(?<first>a)d\k<first>$", ada),
         ("start-date", cutoff, rows[len(first) :]),
         ("stop-date", cutoff, rows),
     ]:
@@ -217,6 +225,31 @@ def check(directory, reference):
         for tool in tools:
             assert command(tool, *args) == b"".join(wanted), (tool, option, value)
         passed.add(option)
+
+    invalid = ("--file-filter", "^src/", "--user-show-filter", "(")
+    for tool in tools:
+        bad = subprocess.run(
+            [tool, "--output-custom-log", "-", *invalid, example],
+            check=False,
+            env=ENV,
+            capture_output=True,
+            timeout=30,
+        )
+        assert bad.returncode == 1 and not bad.stdout, (tool, bad)
+        assert b"user-show-filter" in bad.stderr, (tool, bad.stderr)
+
+    grouped = directory / "grouped.log"
+    grouped.write_text(
+        "1767225600|Ada|A|vendor/x\n"
+        "1767225600|Ada|A|src/a\n"
+        "1767225601|Lin|A|vendor/y\n"
+        "1767225602|Bob|M|src/b\n"
+    )
+    for tool in tools:
+        data = command(
+            tool, "--output-custom-log", "-", "--file-filter", "^vendor/", grouped
+        )
+        assert data == b"1767225600|Ada|A|/src/a\n1767225602|Bob|M|/src/b\n"
 
     # Gource applies the exact cutoff during playback, not saved-log conversion.
     early = directory / "early.log"

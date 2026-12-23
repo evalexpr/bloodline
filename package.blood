@@ -3,10 +3,10 @@ Package {
     version: "0.1.0"
     entry: "bloodline.main"
     ffi: Ffi {
-        symbols: ["SDL_*", "cairo_*", "FT_*", "tj*", "bl_*", "calloc", "free", "write", "isatty",
+        symbols: ["SDL_*", "cairo_*", "FT_*", "tj*", "bl_*", "pcre2_*", "calloc", "free", "write", "isatty",
                   "localtime_r", "strftime", "sin", "cos", "sqrt", "atan2", "exp", "pow", "floor"]
         common: Link {
-            libs: ["SDL2", "cairo", "freetype", "turbojpeg", "m"]
+            libs: ["SDL2", "cairo", "freetype", "turbojpeg", "pcre2-8", "m"]
         }
         macos: Link {
             ld_flags: ["-L/opt/homebrew/lib"]
