@@ -13,8 +13,6 @@ import zlib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
-EXAMPLE = ROOT / "examples/orbit.history"
-CAPTIONS = ROOT / "examples/orbit.captions"
 APP = ROOT / "bloodline"
 ENV = dict(os.environ, TZ="UTC", SDL_VIDEODRIVER="dummy", SDL_RENDER_DRIVER="software")
 
@@ -54,7 +52,7 @@ def image(path):
     )
 
 
-def stream(*args, path=EXAMPLE, seconds=1.2, fps=25):
+def render_stream(path, *args, seconds=1.2, fps=25):
     out = command(
         APP, "-384x240", "-r", fps, "-t", seconds, "-s", 1, "-o", "-", *args, path
     )
@@ -109,7 +107,7 @@ def log_formats(reference):
     print("Input logs:", ", ".join(fixtures))
 
 
-def compare_frames(reference):
+def compare_frames(reference, example):
     # Compare a complete frame without depending on font rasterisation or layout.
     hidden = (
         "date,tree,files,users,usernames,dirnames,filenames,bloom,root,progress,mouse"
@@ -128,7 +126,7 @@ def compare_frames(reference):
         hidden,
         "-o",
         "-",
-        EXAMPLE,
+        example,
     ]
     pixels = bytes.fromhex("215481") * (384 * 240)
     for tool in [APP, reference]:
@@ -141,6 +139,24 @@ def compare_frames(reference):
 def check(directory, reference):
     passed = set()
     gaps = {}
+    # Nested paths, an extensionless file and a burst of changes exercise the
+    # directory labels, file-extension fallback and action queue respectively.
+    example = directory / "test.log"
+    example.write_text(
+        "1767225600|Ada|A|LICENSE\n"
+        "1767225600|Ada|A|README.md\n"
+        "1767225600|Ada|A|src/main.blood\n"
+        + "".join(f"1767225600|Ada|A|src/lib/file{i}.blood\n" for i in range(12))
+        + "1767247200|Lin|A|tests/main.blood\n"
+        "1767254400|Lin|M|src/lib/file1.blood\n"
+        "1767276000|Ada|D|src/lib/file2.blood\n"
+        "1767312000|Ada|M|README.md\n"
+    )
+    captions = directory / "test.captions"
+    captions.write_text("1767225600|First commit\n1767247200|Tests\n")
+
+    def stream(*args, **kwargs):
+        return render_stream(example, *args, **kwargs)
 
     def record(name, condition, reason="same output"):
         if condition:
@@ -157,17 +173,19 @@ def check(directory, reference):
             row.replace(b"|A|", b"|A|/")
             .replace(b"|M|", b"|M|/")
             .replace(b"|D|", b"|D|/")
-            for row in EXAMPLE.read_bytes().splitlines()
+            for row in example.read_bytes().splitlines()
         )
         + b"\n"
     )
     log_formats(reference)
-    actual = custom(EXAMPLE)
+    actual = custom(example)
+    exported = directory / "export.log"
+    command(APP, "--output-custom-log", exported, example)
     if reference:
-        assert command(reference, "--output-custom-log", "-", EXAMPLE) == expected
-        compare_frames(reference)
-    record("output-custom-log", actual == expected)
-    record("path", custom("--path", EXAMPLE) == expected)
+        assert command(reference, "--output-custom-log", "-", example) == expected
+        compare_frames(reference, example)
+    record("output-custom-log", actual == expected == exported.read_bytes())
+    record("path", custom("--path", example) == expected)
     record(
         "log-format",
         command(
@@ -177,7 +195,7 @@ def check(directory, reference):
             "--output-custom-log",
             "-",
             "-",
-            data=EXAMPLE.read_bytes(),
+            data=example.read_bytes(),
         )
         == expected,
     )
@@ -189,11 +207,11 @@ def check(directory, reference):
         ("start-date", "2026-01-01 05:00", b"1767225600|", False),
         ("stop-date", "2026-01-01 05:00", b"1767225600|", True),
     ]:
-        data = custom("--" + option, value, EXAMPLE)
+        data = custom("--" + option, value, example)
         if reference and option != "stop-date":
             assert (
                 command(
-                    reference, "--output-custom-log", "-", "--" + option, value, EXAMPLE
+                    reference, "--output-custom-log", "-", "--" + option, value, example
                 )
                 == data
             ), option
@@ -255,8 +273,8 @@ def check(directory, reference):
         "no-time-travel", custom("--no-time-travel", skew).count(b"1234567890|") == 2
     )
 
-    config = directory / "orbit.conf"
-    command(APP, "--save-config", config, "--title", "Mercury", EXAMPLE)
+    config = directory / "test.conf"
+    command(APP, "--save-config", config, "--title", "Mercury", example)
     record("save-config", "Mercury" in config.read_text())
     record(
         "load-config",
@@ -319,7 +337,6 @@ def check(directory, reference):
         "highlight-users": None,
         "filename-colour": "ff00ff",
         "dir-colour": "ffff00",
-        "dir-name-depth": "1",
         "dir-name-position": "0.95",
         "file-extensions": None,
         "user-image-dir": directory,
@@ -336,7 +353,7 @@ def check(directory, reference):
         "user-scale": "2",
         "camera-mode": "track",
         "hash-seed": "99",
-        "caption-file": CAPTIONS,
+        "caption-file": captions,
         "multi-sampling": None,
     }
     if font:
@@ -345,14 +362,16 @@ def check(directory, reference):
         args = ["--" + name] + ([] if val is None else [val])
         record(name, stream(*args) != base)
     for name, val, extra in [
+        # Force nested labels to draw even if the collision filter would hide them.
+        ("dir-name-depth", "1", ["--highlight-dirs"]),
         ("logo-offset", "40x30", ["--logo", picture]),
         ("colour-images", None, ["--default-user-image", picture]),
         ("highlight-colour", "00ff00", ["--highlight-users"]),
         ("file-extension-fallback", None, ["--file-extensions"]),
-        ("caption-size", "24", ["--caption-file", CAPTIONS]),
-        ("caption-colour", "00ff00", ["--caption-file", CAPTIONS]),
-        ("caption-duration", "0.1", ["--caption-file", CAPTIONS]),
-        ("caption-offset", "16", ["--caption-file", CAPTIONS]),
+        ("caption-size", "24", ["--caption-file", captions]),
+        ("caption-colour", "00ff00", ["--caption-file", captions]),
+        ("caption-duration", "0.1", ["--caption-file", captions]),
+        ("caption-offset", "16", ["--caption-file", captions]),
         ("auto-skip-seconds", "0.1", ["--realtime"]),
         ("loop", None, ["--loop-delay-seconds", "0.05"]),
         ("loop-delay-seconds", "0.05", ["--loop"]),
@@ -364,16 +383,16 @@ def check(directory, reference):
         stream("--filename-time", 2, seconds=2.5) != stream(seconds=2.5),
     )
     png = directory / "frame.png"
-    command(APP, "--output", png, "--transparent", EXAMPLE)
+    command(APP, "--output", png, "--transparent", example)
     record("transparent", png.read_bytes()[25] == 6)
     svg = directory / "replay.svg"
-    command(APP, "--output", svg, "--duration", 5, EXAMPLE)
+    command(APP, "--output", svg, "--duration", 5, example)
     assert (
         ET.parse(svg).getroot().tag.endswith("svg") and b"<animate" in svg.read_bytes()
     )
     if shutil.which("ffmpeg") and shutil.which("ffprobe"):
         movie = directory / "clip.mp4"
-        command(APP, "-384x240", "--output", movie, "--duration", 2, "-r", 25, EXAMPLE)
+        command(APP, "-384x240", "--output", movie, "--duration", 2, "-r", 25, example)
         assert (
             command(
                 "ffprobe",
@@ -390,7 +409,7 @@ def check(directory, reference):
     # Stop-at-end should override a later cutoff once all changes have played.
     end = stream("--stop-at-end", seconds=6)
     record("stop-at-end", 3 * 25 * stride <= len(end) < 6 * 25 * stride)
-    command(APP, "-384x240", "--stop-at-end", "-s", "0.1", EXAMPLE)
+    command(APP, "-384x240", "--stop-at-end", "-s", "0.1", example)
     print("Seeded render SHA256", hashlib.sha256(base).hexdigest())
     return passed, gaps
 

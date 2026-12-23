@@ -7,17 +7,34 @@ const HIST_MAX_CAPTURE: u64 = 1099511627776
 
 /// The change history and captions Gource would play for `s`.
 pub fn history(s: Settings) -> History needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Env } fails { Problem } {
+    let target = HistTarget {}
+    let captions = hist_read(s, mut target)?
+    History { changes: target.changes, captions }
+}
+
+/// Convert one commit at a time, without allocating a replay for log exports.
+pub fn export_log(s: Settings) -> std.bytes.Bytes needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Env } fails { Problem } {
+    let target = HistTarget { export: true }
+    let _ = hist_read(s, mut target)?
+    target.bytes
+}
+
+priv struct HistTarget {
+    export: bool = false
+    changes: Vec<Change> = []
+    bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+priv fn hist_read(s: Settings, mut target: HistTarget) -> Vec<Caption> needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Env } fails { Problem } {
     let zone = hist_load_zone()
     let span = hist_date_span(s, zone)?
     hist_check_branch(s.git_branch)?
     let f = hist_compile_filters(s)?
     let log = hist_read_log(s, span, zone)?
-    let commits = hist_parse_commits(log.format, log.text, mut f, zone)
-    let changes = hist_select_changes(move commits, mut f, s.no_time_travel, span)
-    if changes.is_empty() { fail Problem { message: "no commits found" } }
-    let first = changes[0].time
-    let captions = hist_read_captions(s.caption_file, zone, first)?
-    History { changes, captions }
+    let .Some(first) = hist_collect(log.format, log.text, mut f, zone, s.no_time_travel, span, mut target) else {
+        fail Problem { message: "no commits found" }
+    }
+    hist_read_captions(s.caption_file, zone, first)?
 }
 
 /// The VCS command line Gource shows for `--log-command` (git, svn, hg, bzr, cvs2cl).
@@ -52,24 +69,20 @@ pub fn log_command(s: Settings) -> str fails { Problem } {
     fail Problem { message: "unknown log command '$vcs' (git,svn,hg,bzr,cvs2cl)" }
 }
 
-/// `h` as a Gource custom log: `time|user|A/M/D|path`, plus `|RRGGBB` when a change has a colour.
-pub fn custom_log(h: History) -> str {
-    let out = std.bytes.Bytes.new()
-    for c in h.changes {
-        out.push_i64(c.time)
+/// Gource custom log: `time|user|A/M/D|path`, plus `|RRGGBB` when a change has a colour.
+priv fn hist_write_row(mut out: std.bytes.Bytes, time: i64, user: str, action: Action, path: str, colour: Option<u32>) {
+    out.push_i64(time)
+    out.push_byte('|')
+    out.push_str(user)
+    out.push_byte('|')
+    out.push_byte(hist_action_letter(action))
+    out.push_byte('|')
+    out.push_str(path)
+    if colour is .Some(rgb) {
         out.push_byte('|')
-        out.push_str(c.user)
-        out.push_byte('|')
-        out.push_byte(hist_action_letter(c.action))
-        out.push_byte('|')
-        out.push_str(c.path)
-        if c.colour is .Some(rgb) {
-            out.push_byte('|')
-            hist_push_hex6(mut out, rgb)
-        }
-        out.push_byte('\n')
+        hist_push_hex6(mut out, rgb)
     }
-    std.text.from_utf8_lossy(out.view_of())
+    out.push_byte('\n')
 }
 
 // ===== Pipeline =====
@@ -123,11 +136,13 @@ priv fn hist_typed_stamp(text: str, what: str) -> Option<HistStamp> fails { Prob
     .Some(st)
 }
 
-priv fn hist_select_changes(move commits: Vec<HistCommit>, mut f: HistFilters, no_time_travel: bool, span: HistSpan) -> Vec<Change> {
-    let out: Vec<Change> = []
+priv fn hist_collect(fm: HistFormat, text: str, mut f: HistFilters, z: HistZone, no_time_travel: bool, span: HistSpan, mut target: HistTarget) -> Option<i64> {
+    let cur = HistCur {}
+    let first: Option<i64> = .None
     let started = span.start == 0
     let last = std.i64.MIN
-    for cm in move commits {
+    while !hist_cur_done(cur, text) {
+        let .Some(cm) = hist_parse_one(fm, text, mut cur, mut f, z) else { continue }
         if cm.files.is_empty() || !hist_keep_user(mut f, cm.user) { continue }
         if !started {
             if cm.time < span.start { continue }
@@ -136,11 +151,16 @@ priv fn hist_select_changes(move commits: Vec<HistCommit>, mut f: HistFilters, n
         if span.stop != 0 && cm.time > span.stop { break }
         let t = if no_time_travel && cm.time < last { last } else { cm.time }
         if t > last { last = t }
-        for e in cm.files {
-            out.push(Change { time: t, user: cm.user.clone(), action: e.action, path: e.path.clone(), colour: e.colour })
+        if first.is_none() { first = .Some(t) }
+        for e in move cm.files {
+            if target.export {
+                hist_write_row(mut target.bytes, t, cm.user, e.action, e.path, e.colour)
+            } else {
+                target.changes.push(Change { time: t, user: cm.user.clone(), action: e.action, path: e.path, colour: e.colour })
+            }
         }
     }
-    out
+    first
 }
 
 priv fn hist_read_log(s: Settings, span: HistSpan, z: HistZone) -> HistLog needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { Problem } {
@@ -415,19 +435,6 @@ priv fn hist_parse_one(fm: HistFormat, text: str, mut c: HistCur, mut f: HistFil
         .Cvs2cl => hist_cvs2cl_commit(text, mut c, mut f),
         .Custom => hist_custom_commit(text, mut c, mut f, z),
     }
-}
-
-priv fn hist_parse_commits(fm: HistFormat, text: str, mut f: HistFilters, z: HistZone) -> Vec<HistCommit> {
-    let out: Vec<HistCommit> = []
-    let c = HistCur {}
-    while !hist_cur_done(c, text) {
-        let r = hist_parse_one(fm, text, mut c, mut f, z)
-        match move r {
-            .Some(cm) => out.push(cm),
-            .None => {},
-        }
-    }
-    out
 }
 
 priv fn hist_action_of(c: u8) -> Action {
@@ -740,7 +747,7 @@ priv fn hist_hg_commit(text: str, mut c: HistCur, mut f: HistFilters) -> Option<
 
 /// `^(?:\xEF\xBB\xBF)?([^|]+)\|([^|]*)\|([ADM]?)\|([^|]+)(?:\|#?([a-fA-F0-9]{6}))?`
 priv fn hist_custom_row(raw: str) -> Option<HistRow> {
-    let line = hist_strip_bom(raw)
+    let line: str = if raw.starts_with("\u{FEFF}") { raw[3..] } else { raw }
     let n = line.len()
     let i: u64 = 0
     while i < n && line.byte(i) != '|' { i += 1 }

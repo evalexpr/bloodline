@@ -82,9 +82,10 @@ test "canvas draws, encodes and fails loudly through every headless sink" {
         Canvas.begin(0x102030, 1.0)
         Canvas.rect(8.0, 8.0, 16.0, 16.0, 0xff0000, 1.0)
         Canvas.dot(48.0, 24.0, 6.0, 0x00ff00, 1.0)
-        Canvas.line(-1000000000.0, 40.0, 1000000000.0, 40.0, 3.0, 0x0000ff, 1.0)
         let broken: Vec<u8> = [255, 65, 0xc3]
         Canvas.text(2.0, 46.0, 12.0, 0xffffff, 1.0, 0, broken)
+        // Draw the line last: replacement glyphs can reach its midpoint on Linux.
+        Canvas.line(-1000000000.0, 40.0, 1000000000.0, 40.0, 3.0, 0x0000ff, 1.0)
         Canvas.rect(30.0, 2.0, 4.0, 4.0, 0xffffff, 1.0)
         Canvas.rect(56.0, 2.0, 4.0, 4.0, 0xffffff, 0.5)
         assert Canvas.present() == 1

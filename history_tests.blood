@@ -28,14 +28,28 @@ priv fn hist_zone_stamp(s: str, z: HistZone) -> i64 {
 
 priv fn hist_parse_all(fm: HistFormat, text: str) -> Vec<HistCommit> {
     let f = hist_no_filters()
-    hist_parse_commits(fm, text, mut f, hist_utc_zone())
+    let c = HistCur {}
+    let out: Vec<HistCommit> = []
+    while !hist_cur_done(c, text) {
+        if hist_parse_one(fm, text, mut c, mut f, hist_utc_zone()) is .Some(cm) { out.push(cm) }
+    }
+    out
 }
 
 priv fn hist_changes_of(fm: HistFormat, text: str, s: Settings) -> Vec<Change> {
     let f = try { hist_compile_filters(s)? } catch { Problem { .. } => hist_no_filters() }
     let span = try { hist_date_span(s, hist_utc_zone())? } catch { Problem { .. } => HistSpan {} }
-    let commits = hist_parse_commits(fm, text, mut f, hist_utc_zone())
-    hist_select_changes(move commits, mut f, s.no_time_travel, span)
+    let target = HistTarget {}
+    let _ = hist_collect(fm, text, mut f, hist_utc_zone(), s.no_time_travel, span, mut target)
+    target.changes
+}
+
+priv fn custom_log(h: History) -> str {
+    let out = std.bytes.Bytes.new()
+    for c in h.changes {
+        hist_write_row(mut out, c.time, c.user, c.action, c.path, c.colour)
+    }
+    std.text.from_utf8_lossy(out.view_of())
 }
 
 priv fn hist_as_log(move changes: Vec<Change>) -> str {
@@ -355,11 +369,19 @@ priv fn hist_commit_all(dir: str, path_env: str, date: str, who: str) -> bool ne
 }
 
 priv fn hist_history_log(s: Settings) -> str needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Env } {
-    try {
+    let reference = try {
         custom_log(history(s)?)
     } catch {
         Problem { message } => "error: $message",
     }
+    let exported = try {
+        let bytes = export_log(s)?
+        std.text.from_utf8_lossy(bytes.view_of())
+    } catch {
+        Problem { message } => "error: $message",
+    }
+    assert exported == reference
+    reference
 }
 
 test "real git repository: directory discovery, branches, author time, filters" {

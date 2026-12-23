@@ -93,8 +93,13 @@ priv fn run(args: Vec<str>) needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.
         let t = Canvas.now() * 123.4567
         s.start_position = (t - Math.floor(t)) * s.stop_position
     }
+    if !s.output_custom_log.is_empty() {
+        let log = export_log(s)?
+        if s.output_custom_log == "-" { std.sys.Stdio.write_out(log.view_of())? }
+        else { std.sys.Fs.write(s.output_custom_log, log.into_vec())? }
+        return
+    }
     let h = history(s)?
-    if !s.output_custom_log.is_empty() { output(s.output_custom_log, custom_log(h))?; return }
     if h.changes.is_empty() { fail Problem { message: "no matching file changes" } }
     if std.text.ascii_lower_str(s.output).ends_with(".svg") { output(s.output, animated_svg(h, s))?; return }
     play(mut s, h)?

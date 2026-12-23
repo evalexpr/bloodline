@@ -27,7 +27,7 @@ static void press(SDL_Keycode key, Uint16 mod, int code) {
 int main(void) {
     const void *empty = "";
     assert(bl_open(400, 300, 2 | 8 | 16, 0, (const void *)"20x35", 5,
-                   (const void *)"Orbit", 5, empty, 0, empty, 0, 25));
+                   (const void *)"Test", 4, empty, 0, empty, 0, 25));
     SDL_Window *window = C.window;
     assert(window);
     Uint32 flags = SDL_GetWindowFlags(window);
