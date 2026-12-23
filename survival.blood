@@ -1,0 +1,284 @@
+namespace bloodline
+
+/// One file that was text at the baseline: its baseline path, its path at the target when Git
+/// pairs it with a rename, how many lines it had and how many of them the target still holds.
+pub struct SurvivalFile {
+    pub path: str
+    pub now: str = ""
+    pub lines: u64 = 0
+    pub surviving: u64 = 0
+    pub deleted: bool = false
+}
+
+/// Baseline lines still present at one first-parent commit after the baseline.
+pub struct SurvivalPoint {
+    pub date: str
+    pub surviving: u64
+}
+
+priv struct SurvivalCommit {
+    id: str
+    date: str
+}
+
+/// Lines a tree-to-tree `numstat` reports for one path pair: `lost` is the deleted count,
+/// `binary` marks Git's `-` columns.
+priv struct NumstatEntry {
+    old: str
+    new: str
+    added: u64
+    lost: u64
+    binary: bool
+}
+
+priv const SURVIVAL_SAMPLES: u64 = 8
+priv const SURVIVAL_FILE_ROWS: u64 = 40
+priv const SURVIVAL_RENAME_LIMIT: u64 = 10000
+
+/// Runs `git -C dir ARGS...` as an argv (no shell) and fails `Problem` unless it exits zero.
+priv fn git_output(dir: str, args: Vec<str>) -> std.sys.Output needs { std.sys.Process } fails { Problem } {
+    let cmd = std.sys.command("git")
+    for a in ["-C", dir.clone(), "-c", "core.quotepath=off"] { std.sys.arg(mut cmd, a) }
+    for a in args { std.sys.arg(mut cmd, a) }
+    let out = try { std.sys.Process.run_status(cmd)? } catch {
+        std.sys.IoError { .. } => fail Problem { message: "survival needs git on PATH" }
+    }
+    if !(out.status is std.sys.Exit.Code { code: 0 }) {
+        let why = out.stderr.trim()
+        let first = if why.contains("\n") { why.split("\n")[0].clone() } else { why }
+        fail Problem { message: "git ${args[0]} failed: $first" }
+    }
+    out
+}
+
+priv fn git_text(dir: str, args: Vec<str>) -> str needs { std.sys.Process } fails { Problem } {
+    git_output(dir, args)?.stdout
+}
+
+/// Splits NUL-terminated `git -z` output into its records.
+priv fn nul_records(text: str) -> Vec<str> {
+    let tokens: Vec<str> = []
+    let start: u64 = 0
+    for i in 0..text.len() {
+        if text.byte(i) == 0 {
+            tokens.push(text[start..i].clone())
+            start = i + 1
+        }
+    }
+    tokens
+}
+
+priv fn numstat_count(text: str) -> u64 fails { Problem } {
+    std.num.parse_u64(text) catch {
+        _ => fail Problem { message: "unexpected git numstat count '$text'" }
+    }
+}
+
+/// Parses `git diff-tree -r --numstat -z` output. A plain entry is `ADDED\tLOST\tPATH\0`; a
+/// rename is `ADDED\tLOST\t\0OLD\0NEW\0`; binary files print `-` for both counts.
+priv fn numstat_entries(text: str) -> Vec<NumstatEntry> fails { Problem } {
+    let tokens = nul_records(text)
+    let stats: Vec<NumstatEntry> = []
+    let i: u64 = 0
+    while i < tokens.len() {
+        let fields = tokens[i].split("\t")
+        if fields.len() != 3 { fail Problem { message: "unexpected git numstat line '${tokens[i]}'" } }
+        let binary = fields[0] == "-"
+        let added = if binary { 0 } else { numstat_count(fields[0])? }
+        let lost = if binary { 0 } else { numstat_count(fields[1])? }
+        if fields[2].is_empty() {
+            if i + 2 >= tokens.len() { fail Problem { message: "truncated git numstat rename" } }
+            stats.push(NumstatEntry { old: tokens[i + 1].clone(), new: tokens[i + 2].clone(), added, lost, binary })
+            i += 3
+        } else {
+            stats.push(NumstatEntry { old: fields[2].clone(), new: fields[2].clone(), added, lost, binary })
+            i += 1
+        }
+    }
+    stats
+}
+
+/// A tree-to-tree numstat. With `renames`, Git pairs renames among up to `SURVIVAL_RENAME_LIMIT` files and
+/// `skipped` turns on when it warns that it gave up, so moved files there read as deleted.
+priv fn tree_numstat(dir: str, from: str, to: str, renames: bool, mut skipped: bool) -> Vec<NumstatEntry> needs { std.sys.Process } fails { Problem } {
+    let follow = if renames { "-M" } else { "--no-renames" }
+    let out = git_output(dir, ["diff-tree", "-r", "--numstat", "-z", follow, "-l$SURVIVAL_RENAME_LIMIT", "--diff-algorithm=myers", "--no-textconv", "--ignore-submodules=all", from.clone(), to.clone(), "--"])?
+    if out.stderr.contains("rename detection was skipped") { skipped = true }
+    numstat_entries(out.stdout)?
+}
+
+/// Every text file at `commit` with its line count, by diffing against the empty tree.
+priv fn baseline_text_files(dir: str, commit: str) -> (Vec<SurvivalFile>, u64) needs { std.sys.Process } fails { Problem } {
+    let empty = git_text(dir, ["hash-object", "-t", "tree", "/dev/null"])?.trim()
+    let files: Vec<SurvivalFile> = []
+    let binary: u64 = 0
+    let unused = false
+    for st in tree_numstat(dir, empty, commit, false, mut unused)? {
+        if st.binary {
+            binary += 1
+        } else if st.added > 0 {
+            files.push(SurvivalFile { path: st.new.clone(), now: st.new.clone(), lines: st.added, surviving: st.added })
+        }
+    }
+    (files, binary)
+}
+
+/// Applies a baseline-to-target diff to the baseline files: deleted lines (a changed line is a
+/// deletion plus an addition) stop surviving, and a file Git no longer has loses every line.
+priv fn apply_numstat(mut files: Vec<SurvivalFile>, stats: Vec<NumstatEntry>) {
+    let index: Map<str, u64> = Map.new()
+    for k in 0..files.len() { index.insert(files[k].path.clone(), k) }
+    for st in stats {
+        let .Some(k) = index.lookup(st.old) else { continue }
+        let lost = if st.binary { files[k].lines } else { std.num.min(st.lost, files[k].lines) }
+        files[k].surviving = files[k].lines - lost
+        files[k].now = st.new.clone()
+    }
+}
+
+/// Marks the baseline files whose target path is not in the target tree.
+priv fn mark_deleted_files(mut files: Vec<SurvivalFile>, dir: str, target: str) needs { std.sys.Process } fails { Problem } {
+    let tree: Set<str> = Set.new()
+    for path in nul_records(git_text(dir, ["ls-tree", "-r", "-z", "--name-only", target.clone()])?) { tree.insert(path.clone()) }
+    for f in mut files { f.deleted = !tree.contains(f.now) }
+}
+
+priv fn surviving_lines(files: Vec<SurvivalFile>) -> u64 {
+    let total: u64 = 0
+    for f in files { total += f.surviving }
+    total
+}
+
+/// Floors to tenths so a report never rounds a partial loss up to 100.0%.
+priv fn floor_percent(part: u64, whole: u64) -> str {
+    if whole == 0 { return "n/a" }
+    let tenths = part * 1000 / whole
+    "${tenths / 10}.${tenths % 10}%"
+}
+
+priv fn pad_left(text: str, width: u64) -> str {
+    if text.len() >= width { return text.clone() }
+    let out = std.text.repeat(" ", width - text.len())
+    out.push(text)
+    out
+}
+
+priv fn looks_like_date(text: str) -> bool {
+    if text.len() < 10 { return false }
+    for i in 0..10 {
+        let c = text.byte(i)
+        let dash = i == 4 || i == 7
+        if dash && c != '-' { return false }
+        if !dash && (c < '0' || c > '9') { return false }
+    }
+    true
+}
+
+priv fn first_parent_commits(dir: str, target: str) -> Vec<SurvivalCommit> needs { std.sys.Process } fails { Problem } {
+    let commits: Vec<SurvivalCommit> = []
+    for line in git_text(dir, ["rev-list", "--first-parent", "--reverse", "--format=%H %cI", target.clone()])?.lines() {
+        if line.starts_with("commit ") || line.is_empty() { continue }
+        let parts = line.split(" ")
+        if parts.len() == 2 { commits.push(SurvivalCommit { id: parts[0].clone(), date: parts[1].clone() }) }
+    }
+    commits
+}
+
+priv fn short_id(id: str) -> str {
+    if id.len() > 12 { id[0..12].clone() } else { id.clone() }
+}
+
+priv fn date_day(date: str) -> str {
+    if date.len() > 10 { date[0..10].clone() } else { date.clone() }
+}
+
+/// A Git of Theseus style survival report: of the lines in tracked text files at a baseline
+/// commit, how many Git's tree diff still finds unchanged at the target, overall, over the
+/// first-parent history and per file. The baseline is the last first-parent commit before
+/// `s.start_date` when set, else the first commit; the target is `s.git_branch` or `HEAD`.
+pub fn survival(s: Settings) -> str needs { std.sys.Process } fails { Problem } {
+    let dir = if s.path.is_empty() { "." } else { s.path.clone() }
+    let branch = if s.git_branch.is_empty() { "HEAD" } else { s.git_branch.clone() }
+    if branch.starts_with("-") { fail Problem { message: "invalid git branch '$branch'" } }
+    let target = git_text(dir, ["rev-parse", "--verify", "--quiet", "--end-of-options", "$branch^{commit}"])?.trim()
+    let commits = first_parent_commits(dir, target)?
+    if commits.is_empty() { fail Problem { message: "no commits on $branch" } }
+    let base: u64 = 0
+    let how = "first commit on $branch"
+    if !s.start_date.is_empty() {
+        if !looks_like_date(s.start_date) { fail Problem { message: "start date must look like YYYY-MM-DD" } }
+        let found = git_text(dir, ["rev-list", "-1", "--first-parent", "--before=${s.start_date}", target.clone()])?.trim()
+        if found.is_empty() { fail Problem { message: "no commit on $branch before ${s.start_date}" } }
+        for k in 0..commits.len() { if commits[k].id == found { base = k } }
+        how = "last commit before ${s.start_date}"
+    }
+    let baseline = commits[base].id.clone()
+    let (files, binary) = baseline_text_files(dir, baseline)?
+    let lines: u64 = 0
+    for f in files { lines += f.lines }
+
+    let points: Vec<SurvivalPoint> = [SurvivalPoint { date: date_day(commits[base].date), surviving: lines }]
+    let later = commits.len() - 1 - base
+    let steps = std.num.min(SURVIVAL_SAMPLES, later)
+    let skipped = false
+    for k in 1..steps {
+        let at = base + later * k / steps
+        let sample = files.clone()
+        apply_numstat(mut sample, tree_numstat(dir, baseline, commits[at].id, true, mut skipped)?)
+        points.push(SurvivalPoint { date: date_day(commits[at].date), surviving: surviving_lines(sample) })
+    }
+    apply_numstat(mut files, tree_numstat(dir, baseline, target, true, mut skipped)?)
+    mark_deleted_files(mut files, dir, target)?
+    let kept = surviving_lines(files)
+    if later > 0 { points.push(SurvivalPoint { date: date_day(commits[commits.len() - 1].date), surviving: kept }) }
+
+    let deleted: u64 = 0
+    let changed: u64 = 0
+    for f in files {
+        if f.deleted { deleted += 1 } else if f.surviving < f.lines { changed += 1 }
+    }
+    let out = "Bloodline survival report\n"
+    out.push("Baseline: ${short_id(baseline)} ${commits[base].date} ($how)\n")
+    out.push("Target:   ${short_id(target)} ${commits[commits.len() - 1].date} ($branch)\n\n")
+    out.push("Baseline lines surviving at target: $kept of $lines (${floor_percent(kept, lines)})\n")
+    out.push("Baseline text files: ${files.len()} (${files.len() - deleted - changed} untouched, $changed changed, $deleted deleted); $binary binary skipped\n")
+
+    if skipped { out.push("Warning: Git skipped rename detection (over $SURVIVAL_RENAME_LIMIT candidates); moved files count as deleted.\n") }
+
+    if points.len() > 1 {
+        out.push("\nSurvival over first-parent history\n")
+        for p in points { out.push("  ${p.date}  ${pad_left(floor_percent(p.surviving, lines), 6)}  ${p.surviving}\n") }
+    }
+
+    let rows: Vec<SurvivalFile> = []
+    for f in files { if f.surviving < f.lines { rows.push(f.clone()) } }
+    rows.sort_by { a, b =>
+        let la = a.lines - a.surviving
+        let lb = b.lines - b.surviving
+        if la != lb { if la > lb { .Less } else { .Greater } } else { std.text.cmp(a.path, b.path) }
+    }
+    if !rows.is_empty() {
+        out.push("\nFiles that lost baseline lines (most lost first)\n")
+        out.push("  surviving  baseline  survival  path\n")
+        for k in 0..std.num.min(rows.len(), SURVIVAL_FILE_ROWS) {
+            let f = rows[k].clone()
+            let path = if f.deleted { "${f.path} (deleted)" } else if f.now != f.path { "${f.path} -> ${f.now}" } else { f.path.clone() }
+            out.push("  ${pad_left("${f.surviving}", 9)}  ${pad_left("${f.lines}", 8)}  ${pad_left(floor_percent(f.surviving, f.lines), 8)}  $path\n")
+        }
+        if rows.len() > SURVIVAL_FILE_ROWS { out.push("  ... ${rows.len() - SURVIVAL_FILE_ROWS} more\n") }
+    }
+
+    out.push("""
+
+Definitions
+  Baseline lines: lines in files Git treats as text in the baseline commit's tree.
+  Surviving: baseline lines that `git diff-tree -M` (Myers diff) leaves unchanged at a later
+  commit. An edited line counts as removed; renames Git detects (50% similar) are followed.
+Limitations
+  Compares snapshots, not blame: a line removed and later restored counts as surviving, and
+  code moved between files or copied counts as removed. Whitespace-only edits count as changes.
+  Lines added after the baseline are not measured, and survival says nothing about quality.
+  Dates are committer dates on the first-parent chain; submodules are ignored.
+""")
+    out
+}

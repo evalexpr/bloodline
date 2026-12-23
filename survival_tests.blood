@@ -1,0 +1,95 @@
+namespace bloodline
+
+priv fn survival_git(dir: str, env: Vec<str>, args: Vec<str>) needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("git")
+    for a in ["-C", dir.clone()] { std.sys.arg(mut cmd, a) }
+    for a in args { std.sys.arg(mut cmd, a) }
+    cmd.env = .Some(env.clone())
+    let out = std.sys.Process.run_status(cmd)?
+    assert out.status is std.sys.Exit.Code { code: 0 }
+}
+
+priv fn survival_commit(dir: str, path_env: str, date: str, message: str) needs { std.sys.Process } fails { std.sys.IoError } {
+    let env: Vec<str> = [
+        path_env.clone(), "HOME=$dir", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null",
+        "GIT_AUTHOR_NAME=Ada", "GIT_AUTHOR_EMAIL=ada@example.invalid",
+        "GIT_COMMITTER_NAME=Ada", "GIT_COMMITTER_EMAIL=ada@example.invalid",
+        "GIT_AUTHOR_DATE=$date", "GIT_COMMITTER_DATE=$date",
+    ]
+    survival_git(dir, env, ["add", "-A"])?
+    survival_git(dir, env, ["commit", "-q", "-m", message.clone()])?
+}
+
+priv fn numbered_lines(prefix: str, n: u64) -> str {
+    let out = ""
+    for i in 1..=n { out.push("$prefix $i\n") }
+    out
+}
+
+test "numstat parsing reads plain, renamed and binary entries" {
+    let stats = numstat_entries("3\t1\ta.txt\u{0}0\t2\t\u{0}old.txt\u{0}new.txt\u{0}-\t-\tlogo.png\u{0}")?
+    assert stats.len() == 3
+    assert stats[0].old == "a.txt" && stats[0].added == 3 && stats[0].lost == 1
+    assert stats[1].old == "old.txt" && stats[1].new == "new.txt" && stats[1].lost == 2
+    assert stats[2].binary
+}
+
+test "percentages floor so partial loss never shows 100%" {
+    assert floor_percent(9999, 10000) == "99.9%"
+    assert floor_percent(1, 3) == "33.3%"
+    assert floor_percent(0, 0) == "n/a"
+    assert looks_like_date("2024-02-01 10:00:00 +0000") && !looks_like_date("yesterday")
+}
+
+test "survival counts baseline lines kept across edits, renames and deletions" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bloodline_survival")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = td.join("repo")?
+        std.sys.Fs.make_dir_all(dir)?
+        let path_env = "PATH=${std.sys.Env.var("PATH") ?? "/usr/bin:/bin"}"
+        let env: Vec<str> = [path_env.clone(), "HOME=$dir", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null"]
+        survival_git(dir, env, ["init", "-q", "-b", "main"])?
+
+        // Day 1: the first commit, 10 lines in one file.
+        std.sys.write_text(std.path.join(dir, "keep.txt"), numbered_lines("keep", 10))?
+        survival_commit(dir, path_env, "2024-01-01T12:00:00+00:00", "first")?
+
+        // Day 2, the dated baseline: keep 10, edit 8, rename 6, gone 4, a binary file.
+        std.sys.write_text(std.path.join(dir, "edit.txt"), numbered_lines("edit", 8))?
+        std.sys.write_text(std.path.join(dir, "move.txt"), numbered_lines("move", 6))?
+        std.sys.write_text(std.path.join(dir, "gone.txt"), numbered_lines("gone", 4))?
+        std.sys.Fs.write(std.path.join(dir, "logo.bin"), [0u8, 1u8, 2u8, 0u8, 10u8])?
+        survival_commit(dir, path_env, "2024-01-02T12:00:00+00:00", "baseline")?
+
+        // Day 3: rewrite 3 of 8 lines in edit.txt and add 5 new lines.
+        std.sys.write_text(std.path.join(dir, "edit.txt"), "edit 1\nEDIT 2\nedit 3\nEDIT 4\nedit 5\nedit 6\nEDIT 7\nedit 8\nnew\nnew\nnew\nnew\nnew\n")?
+        survival_commit(dir, path_env, "2024-01-03T12:00:00+00:00", "edit")?
+
+        // Day 4: rename move.txt unchanged and delete gone.txt.
+        survival_git(dir, env, ["mv", "move.txt", "moved.txt"])?
+        std.sys.Fs.remove(std.path.join(dir, "gone.txt"))?
+        survival_commit(dir, path_env, "2024-01-04T12:00:00+00:00", "move and delete")?
+
+        let report = survival(Settings { path: dir.clone(), start_date: "2024-01-02 18:00:00 +0000" })?
+        // Baseline 28 text lines; 3 edited and 4 deleted are lost, so 21 survive.
+        assert report.contains("Baseline lines surviving at target: 21 of 28 (75.0%)")
+        assert report.contains("(last commit before 2024-01-02 18:00:00 +0000)")
+        assert report.contains("Baseline text files: 4 (2 untouched, 1 changed, 1 deleted); 1 binary skipped")
+        assert report.contains("        0         4      0.0%  gone.txt (deleted)")
+        assert report.contains("        5         8     62.5%  edit.txt")
+        assert !report.contains("move.txt ->")
+        assert report.contains("  2024-01-03   89.2%  25")
+        assert report.contains("  2024-01-04   75.0%  21")
+
+        // Without a start date the first commit is the baseline: keep.txt is untouched.
+        let first = survival(Settings { path: dir.clone() })?
+        assert first.contains("Baseline lines surviving at target: 10 of 10 (100.0%)")
+        assert first.contains("(first commit on HEAD)")
+
+        let bad = try survival(Settings { path: dir.clone(), git_branch: "--output=x" })
+        assert bad.is_err()
+        let early = try survival(Settings { path: dir.clone(), start_date: "2023-01-01" })
+        assert early.is_err()
+    }
+}
