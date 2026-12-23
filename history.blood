@@ -28,6 +28,8 @@ priv struct HistTarget {
 priv fn hist_read(s: Settings, mut target: HistTarget) -> Vec<Caption> needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Env } fails { Problem } {
     let zone = hist_load_zone()
     let span = hist_date_span(s, zone)?
+    // Gource applies the exact stop time only during playback.
+    if target.export && !s.stop_from_year { span.stop = 0 }
     hist_check_branch(s.git_branch)?
     let f = hist_compile_filters(s)?
     let log = hist_read_log(s, span, zone)?
@@ -183,7 +185,7 @@ priv fn hist_read_log(s: Settings, span: HistSpan, z: HistZone) -> HistLog needs
         root = found.root
         vcs = found.vcs
     }
-    let failed = if span.start != 0 || span.stop != 0 { "failed to generate log file for the specified time period" } else { "failed to generate log file" }
+    let failed = if !span.start_day.is_empty() || !span.stop_day.is_empty() { "failed to generate log file for the specified time period" } else { "failed to generate log file" }
     let text = hist_generate_log(vcs, root, s, span, failed)?
     hist_detected(move text, vcs, z, failed)?
 }
@@ -273,7 +275,11 @@ priv fn hist_git_args(s: Settings, span: HistSpan) -> Vec<str> {
     let args: Vec<str> = ["log", "--reverse", "--raw", "--encoding=UTF-8", "--no-renames", "--no-show-signature", "--no-color"]
     args.push(if s.author_time { "--pretty=format:user:%aN%n%at" } else { "--pretty=format:user:%aN%n%ct" })
     if span.start != 0 { args.push("--since=@${span.start}") }
-    if span.stop != 0 { args.push("--until=@${span.stop}") }
+    if span.stop != 0 {
+        args.push("--until=@${span.stop}")
+    } else if !span.stop_day.is_empty() {
+        args.push("--until=${span.stop_day}")
+    }
     if !s.git_branch.is_empty() { args.push(s.git_branch.clone()) }
     args
 }

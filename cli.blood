@@ -459,12 +459,14 @@ priv fn apply(mut s: Settings, name: str, value: str) needs { std.sys.Fs } fails
         "stop-date" => {
             check(is_date(value), name, value, "use YYYY-MM-DD hh:mm:ss +tz")?
             s.stop_date = value.clone()
+            s.stop_from_year = false
         }
         "year" => {
             check(value.len() == 4 && is_digits(value), name, value, "use YYYY")?
             let year = whole(name, value, 1000, 9998)?
             s.start_date = "$value-01-01"
             s.stop_date = "${year + 1}-01-01"
+            s.stop_from_year = true
         }
         "start-position" => {
             if value == "random" {

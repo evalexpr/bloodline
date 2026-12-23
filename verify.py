@@ -199,43 +199,51 @@ def check(directory, reference):
         )
         == expected,
     )
-    for option, value, term, wanted in [
-        ("file-filter", r"\.blood$", b".blood", False),
-        ("file-show-filter", r"\.blood$", b".blood", True),
-        ("user-filter", "^Ada$", b"|Ada|", False),
-        ("user-show-filter", "^Ada$", b"|Ada|", True),
-        ("start-date", "2026-01-01 05:00", b"1767225600|", False),
-        ("stop-date", "2026-01-01 05:00", b"1767225600|", True),
+    rows = expected.splitlines(keepends=True)
+    first = [r for r in rows if r.startswith(b"1767225600|")]
+    ada = [r for r in rows if b"|Ada|" in r]
+    lin = [r for r in rows if b"|Lin|" in r]
+    cutoff = "2026-01-01 05:00"
+    tools = [APP, reference] if reference else [APP]
+    for option, value, wanted in [
+        ("file-filter", r"\.blood$", [r for r in rows if b".blood" not in r]),
+        ("file-show-filter", r"\.blood$", [r for r in rows if b".blood" in r]),
+        ("user-filter", "^Ada$", lin),
+        ("user-show-filter", "^Ada$", ada),
+        ("start-date", cutoff, rows[len(first) :]),
+        ("stop-date", cutoff, rows),
     ]:
-        data = custom("--" + option, value, example)
-        if reference and option != "stop-date":
-            assert (
-                command(
-                    reference, "--output-custom-log", "-", "--" + option, value, example
-                )
-                == data
-            ), option
-        rows = data.splitlines()
-        if option in ("start-date", "stop-date"):
-            record(
-                option,
-                bool(rows)
-                and all(
-                    (int(row.split(b"|")[0]) < 1767243600) == wanted for row in rows
-                ),
-            )
-        else:
-            record(option, bool(rows) and all((term in row) == wanted for row in rows))
+        args = ("--output-custom-log", "-", "--" + option, value, example)
+        for tool in tools:
+            assert command(tool, *args) == b"".join(wanted), (tool, option, value)
+        passed.add(option)
+
+    # Gource applies the exact cutoff during playback, not saved-log conversion.
+    early = directory / "early.log"
+    early.write_bytes(b"".join(first))
+    stopped = stream("--stop-date", cutoff)
+    assert stopped == render_stream(early) and stopped != stream(), "stop-date playback"
+    stdin_args = ("--log-format", "custom", "--stop-date", cutoff, "-")
+    for tool in tools:
+        data = command(
+            tool, "--output-custom-log", "-", *stdin_args, data=example.read_bytes()
+        )
+        assert data == expected, (tool, "stop-date on stdin")
+    years = directory / "years.log"
+    years.write_bytes(example.read_bytes() + b"1798848000|Ada|M|README.md\n")
+    assert custom("--year", "2026", years) == expected
+    assert custom("--stop-date", cutoff, "--year", "2026", years) == expected
+    assert custom("--year", "2026", "--stop-date", cutoff, years) == custom(years)
 
     repo = directory / "repo"
     command("git", "init", "-q", "-b", "main", repo)
-    for index in (1, 2):
+    for index, timestamp in enumerate((1767225701, 1767398502), start=1):
         (repo / "file.txt").write_text(str(index))
         command("git", "-C", repo, "add", "file.txt")
         env = dict(
             ENV,
             GIT_AUTHOR_DATE=f"@176722560{index} +0000",
-            GIT_COMMITTER_DATE=f"@176722570{index} +0000",
+            GIT_COMMITTER_DATE=f"@{timestamp} +0000",
         )
         command(
             "git",
@@ -255,7 +263,14 @@ def check(directory, reference):
         if index == 1:
             command("git", "-C", repo, "branch", "early")
     log = custom(repo)
-    assert log == b"1767225701|Lin|A|/file.txt\n1767225702|Lin|M|/file.txt\n", log
+    assert log == b"1767225701|Lin|A|/file.txt\n1767398502|Lin|M|/file.txt\n", log
+    # The first commit is one second after the cutoff. The second is two days later.
+    git_cutoff = ("--stop-date", "2026-01-01 00:01:40", repo)
+    for tool in tools:
+        assert (
+            command(tool, "--output-custom-log", "-", *git_cutoff)
+            == log.splitlines(True)[0]
+        )
     if reference:
         assert command(reference, "--output-custom-log", "-", repo) == log
     assert b"0 of 1 (0.0%)" in command(APP, "--survival", repo)

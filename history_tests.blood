@@ -411,7 +411,13 @@ test "real git repository: directory discovery, branches, author time, filters" 
             assert hist_history_log(Settings { path: hist_join_path(dir, "src/deep") }) == main_log
             assert hist_history_log(Settings { path: dir.clone(), log_format: "git", git_branch: "feature" }) == "${main_log}1600000300|Carol|A|/feature.txt\n"
             assert hist_history_log(Settings { path: dir.clone(), file_filter: ["\\.md$"], user_show_filter: ["^Bob$"] }) == "1600000100|Bob|A|/src/deep/café.txt\n1600000100|Bob|M|/src/main.c\n"
-            assert hist_history_log(Settings { path: dir.clone(), start_date: "2020-09-13 12:28:00Z", stop_date: "2020-09-13 12:29:00Z" }) == "1600000100|Bob|A|/src/deep/café.txt\n1600000100|Bob|M|/src/main.c\n"
+            let window = Settings { path: dir.clone(), start_date: "2020-09-13 12:28:00Z", stop_date: "2020-09-13 12:29:00Z" }
+            let replay = history(window) ?? History {}
+            let exported = export_log(window) ?? std.bytes.Bytes.new()
+            let bob = "1600000100|Bob|A|/src/deep/café.txt\n1600000100|Bob|M|/src/main.c\n"
+            assert custom_log(replay) == bob
+            assert std.text.from_utf8_lossy(exported.view_of()) == "${bob}1600000200|Alice|D|/README.md\n"
+            assert hist_history_log(Settings { path: dir.clone(), stop_date: "2020-09-11 12:00Z" }) == "error: failed to generate log file for the specified time period"
             assert hist_history_log(Settings { path: dir.clone(), start_date: "2030-01-01" }) == "error: failed to generate log file for the specified time period"
             assert hist_history_log(Settings { path: hist_join_path(dir, "src"), log_format: "git" }) == "error: failed to generate log file"
 

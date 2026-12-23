@@ -113,11 +113,12 @@ python3 verify.py --controls --reference "$(command -v gource)" --manual out/gou
 
 The suite checks the effects of **88 of 91** documented long options. Many visual checks change one setting and compare frames against Bloodline's default rendering. The count excludes `--screen`, `--high-dpi` and `--no-vsync`, which depend on the display. It measures option coverage. Gource and Bloodline use different renderers, layouts, colours and timing.
 
-Direct comparisons cover Git, Mercurial, Bazaar, Subversion, cvs2cl and custom log fixtures, file and user filters, a start date, and a solid background frame with the scene hidden. Only Git was tested with a live repository.
+Direct comparisons cover Git, Mercurial, Bazaar, Subversion, cvs2cl and custom log fixtures, file and user filters, start and stop dates, and a solid background frame with the scene hidden. Only Git was tested with a live repository.
 
 - Standard input is buffered until EOF. Filters support a subset of PCRE without lookarounds or backreferences.
 - Bloodline reads the first `[display]` and `[gource]` sections of a config. There is no multi-section playlist.
-- `--stop-date` trims exported custom logs. Gource 0.56 kept later entries on the sample. `--stop-at-time` ends at the requested time, while Gource can keep drawing until contributors fade.
+- `--stop-date` sets the exact cutoff for playback. As in Gource, `--output-custom-log` keeps later rows from a saved log or standard input. For a Git repository, it passes a date to `git log --until` and rounds a time after midnight up to the next day. Check the last exported timestamp before sharing a log.
+- `--stop-at-time` ends at the requested time, while Gource can keep drawing until contributors fade.
 - `--multi-sampling` uses 16 samples on the edges of small circles and thin lines in software. The native renderer can slow down with thousands of active files.
 
 ## Implementation and credits
