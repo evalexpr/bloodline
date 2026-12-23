@@ -2,6 +2,8 @@
 
 Watch a Git repository grow. Directories branch out, files light up, and contributors move between the files they change.
 
+![Animated history of Orbit. Ada, Lin, and Noor build a small project as its directories grow into branches.](examples/orbit.svg)
+
 Bloodline is an independent [Gource](https://github.com/acaudwell/Gource) rewrite in [Blood](https://github.com/anomalyco/blood). The compatibility target is [Gource 0.56](https://github.com/acaudwell/Gource/tree/gource-0.56).
 
 ## Sample history
