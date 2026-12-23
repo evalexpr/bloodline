@@ -37,6 +37,8 @@ priv fn decode_jpeg(bytes: [u8]) -> u64 needs { Native, std.Unsafe } {
     let sub = 0i32
     let space = 0i32
     if Native.jpeg_info(handle, bytes, mut w, mut h, mut sub, mut space) != 0 { return 0 }
+    // TurboJPEG 2.x can accept a tables-only stream without setting dimensions.
+    if w <= 0 || h <= 0 { return 0 }
     let surface = checked_surface(Native.surface(0, w, h))
     if surface == 0 { return 0 }
     Native.flush(surface)

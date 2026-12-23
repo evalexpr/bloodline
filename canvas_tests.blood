@@ -177,6 +177,8 @@ test "canvas draws, encodes and fails loudly through every headless sink" {
         std.sys.Fs.write(jpeg, canvas_tiny_jpeg())?
         let corrupt = tmp.join("truncated.jpg")?
         std.sys.Fs.write(corrupt, [255, 216, 255, 224])?
+        let no_frame = tmp.join("no-frame.jpg")?
+        std.sys.Fs.write(no_frame, [255, 216, 255, 217])? // SOI and EOI only
         let pics = tmp.join("images.ppm")?
         assert Canvas.open(64, 48, 0, 0, "", "", "", pics, 60) == 1
         Canvas.begin(0, 1.0)
@@ -185,6 +187,7 @@ test "canvas draws, encodes and fails loudly through every headless sink" {
         assert Canvas.image(white, 30.0, 0.0, 4.0, 0.0, 0xffffff, 1.0) == 1
         assert Canvas.image(jpeg, 40.0, 0.0, 16.0, 16.0, 0xffffff, 1.0) == 1
         assert Canvas.image(corrupt, 0.0, 0.0, 16.0, 16.0, 0xffffff, 1.0) == 0
+        assert Canvas.image(no_frame, 0.0, 0.0, 16.0, 16.0, 0xffffff, 1.0) == 0
         assert Canvas.image(clear, 0.0, 20.0, 16.0, 16.0, 0xffffff, 1.0) == 1
         assert Canvas.image(white, 20.0, 20.0, 8.0, 8.0, 0xffffff, 0.5) == 1
         assert Canvas.image(tmp.join("missing.png")?, 0.0, 0.0, 4.0, 4.0, 0xffffff, 1.0) == 0
