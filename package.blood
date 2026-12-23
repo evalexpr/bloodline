@@ -1,4 +1,17 @@
 Package {
     name: "bloodline"
-    ffi: Ffi { symbols: ["sin", "cos", "sqrt", "atan2", "exp", "pow", "floor"] }
+    version: "0.1.0"
+    entry: "bloodline.main"
+    ffi: Ffi {
+        symbols: ["bl_*", "sin", "cos", "sqrt", "atan2", "exp", "pow", "floor"]
+        common: Link {
+            c_sources: ["canvas.c"]
+            c_flags: ["-Wall", "-O2"]
+            libs: ["SDL2", "cairo", "freetype", "jpeg", "m"]
+        }
+        macos: Link {
+            c_flags: ["-I/opt/homebrew/include"]
+            ld_flags: ["-L/opt/homebrew/lib"]
+        }
+    }
 }

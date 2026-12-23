@@ -1,0 +1,2291 @@
+namespace bloodline
+
+const HIST_NONE: u64 = 18446744073709551615
+const HIST_MAX_CAPTURE: u64 = 1099511627776
+
+// ===== Public API =====
+
+/// The change history and captions Gource would play for `s`.
+pub fn history(s: Settings) -> History needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Env } fails { Problem } {
+    let zone = hist_load_zone()
+    let span = hist_date_span(s, zone)?
+    hist_check_branch(s.git_branch)?
+    let f = hist_compile_filters(s)?
+    let log = hist_read_log(s, span, zone)?
+    let commits = hist_parse_commits(log.format, log.text, mut f, zone)
+    let changes = hist_select_changes(move commits, mut f, s.no_time_travel, span)
+    if changes.is_empty() { fail Problem { message: "no commits found" } }
+    let first = changes[0].time
+    let captions = hist_read_captions(s.caption_file, zone, first)?
+    History { changes, captions }
+}
+
+/// The VCS command line Gource shows for `--log-command` (git, svn, hg, bzr, cvs2cl).
+pub fn log_command(s: Settings) -> str fails { Problem } {
+    let vcs = s.log_command.clone()
+    let start = hist_typed_stamp(s.start_date, "start-date")?
+    let stop = hist_typed_stamp(s.stop_date, "stop-date")?
+    if vcs == "git" {
+        hist_check_branch(s.git_branch)?
+        let cmd = "git log --reverse --raw --encoding=UTF-8 --no-renames --no-show-signature"
+        if s.author_time { cmd.push(" --pretty=format:user:%aN%n%at") } else { cmd.push(" --pretty=format:user:%aN%n%ct") }
+        if start is .Some(a) { cmd.push(" --since ${hist_sh_quote(hist_stamp_text(a))}") }
+        if stop is .Some(b) { cmd.push(" --until ${hist_sh_quote(hist_stamp_text(b))}") }
+        if !s.git_branch.is_empty() { cmd.push(" ${hist_sh_quote(s.git_branch)}") }
+        return cmd
+    }
+    let since = if start is .Some(a) { hist_stamp_day(a, false) } else { "" }
+    let until = if stop is .Some(b) { hist_stamp_day(b, true) } else { "" }
+    if vcs == "svn" {
+        let args = hist_svn_args(since, until)
+        return "svn ${std.text.join(args, " ")}"
+    }
+    if vcs == "hg" {
+        let range = if !since.is_empty() && !until.is_empty() { "--date '$since to $until'" } else if !since.is_empty() { "--date '>$since'" } else if !until.is_empty() { "--date '<$until'" } else { "" }
+        return "hg log $range -r 0:tip --template \"$HIST_HG_TEMPLATE\""
+    }
+    if vcs == "bzr" {
+        return "bzr ${std.text.join(hist_bzr_args(since, until), " ")}"
+    }
+    if vcs == "cvs2cl" { return "cvs2cl --chrono --stdout --xml -g-q" }
+    if vcs == "cvs" { fail Problem { message: "please use 'cvs2cl' to generate a CVS log" } }
+    fail Problem { message: "unknown log command '$vcs' (git,svn,hg,bzr,cvs2cl)" }
+}
+
+/// `h` as a Gource custom log: `time|user|A/M/D|path`, plus `|RRGGBB` when a change has a colour.
+pub fn custom_log(h: History) -> str {
+    let out = std.bytes.Bytes.new()
+    for c in h.changes {
+        out.push_i64(c.time)
+        out.push_byte('|')
+        out.push_str(c.user)
+        out.push_byte('|')
+        out.push_byte(hist_action_letter(c.action))
+        out.push_byte('|')
+        out.push_str(c.path)
+        if c.colour is .Some(rgb) {
+            out.push_byte('|')
+            hist_push_hex6(mut out, rgb)
+        }
+        out.push_byte('\n')
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+// ===== Pipeline =====
+
+@derive(Copy, Eq)
+priv enum HistFormat { Git, GitRaw, Hg, Bzr, Svn, Cvs2cl, Custom }
+
+priv struct HistEntry {
+    action: Action
+    path: str
+    colour: Option<u32> = .None
+}
+
+priv struct HistCommit {
+    time: i64 = 0
+    user: str = ""
+    files: Vec<HistEntry> = []
+}
+
+priv struct HistLog {
+    format: HistFormat
+    text: str
+}
+
+/// Date bounds: timestamps (0 when unset, as Gource) and Gource's `%Y-%m-%d` day strings.
+priv struct HistSpan {
+    start: i64 = 0
+    stop: i64 = 0
+    start_day: str = ""
+    stop_day: str = ""
+}
+
+priv fn hist_date_span(s: Settings, z: HistZone) -> HistSpan fails { Problem } {
+    let sp = HistSpan {}
+    if hist_typed_stamp(s.start_date, "start-date")? is .Some(a) {
+        sp.start = hist_stamp_time(a, z)
+        sp.start_day = hist_day_text(hist_local_fields(z, sp.start))
+    }
+    if hist_typed_stamp(s.stop_date, "stop-date")? is .Some(b) {
+        sp.stop = hist_stamp_time(b, z)
+        let lf = hist_local_fields(z, sp.stop)
+        let rounded = if lf.h > 0 || lf.mi > 0 || lf.sec > 0 { sp.stop + 86400 } else { sp.stop }
+        sp.stop_day = hist_day_text(hist_local_fields(z, rounded))
+    }
+    sp
+}
+
+priv fn hist_typed_stamp(text: str, what: str) -> Option<HistStamp> fails { Problem } {
+    if text.is_empty() { return .None }
+    let .Some(st) = hist_parse_stamp(text) else { fail Problem { message: "invalid $what value '$text'" } }
+    .Some(st)
+}
+
+priv fn hist_select_changes(move commits: Vec<HistCommit>, mut f: HistFilters, no_time_travel: bool, span: HistSpan) -> Vec<Change> {
+    let out: Vec<Change> = []
+    let started = span.start == 0
+    let last = std.i64.MIN
+    for cm in move commits {
+        if cm.files.is_empty() || !hist_keep_user(mut f, cm.user) { continue }
+        if !started {
+            if cm.time < span.start { continue }
+            started = true
+        }
+        if span.stop != 0 && cm.time > span.stop { break }
+        let t = if no_time_travel && cm.time < last { last } else { cm.time }
+        if t > last { last = t }
+        for e in cm.files {
+            out.push(Change { time: t, user: cm.user.clone(), action: e.action, path: e.path.clone(), colour: e.colour })
+        }
+    }
+    out
+}
+
+priv fn hist_read_log(s: Settings, span: HistSpan, z: HistZone) -> HistLog needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { Problem } {
+    hist_check_format_name(s.log_format)?
+    if s.path == "-" {
+        let text = hist_read_stdin()?
+        return hist_detected(move text, s.log_format, z, "unsupported log format (you may need to regenerate your log file)")?
+    }
+    let kind = hist_path_kind(s.path)
+    if kind is .None { fail Problem { message: "unable to read log file '${s.path}'" } }
+    if !(kind is .Some(.Dir)) {
+        let bytes = try { std.sys.Fs.read(s.path)? } catch { std.sys.IoError { .. } => fail Problem { message: "unable to read log file '${s.path}'" } }
+        let text = std.text.from_utf8_lossy(bytes.view_of())
+        return hist_detected(move text, s.log_format, z, "unsupported log format (you may need to regenerate your log file)")?
+    }
+    let root = s.path.clone()
+    let vcs = s.log_format.clone()
+    if vcs.is_empty() {
+        let .Some(found) = hist_find_repo(s.path) else { fail Problem { message: "directory not supported" } }
+        root = found.root
+        vcs = found.vcs
+    }
+    let failed = if span.start != 0 || span.stop != 0 { "failed to generate log file for the specified time period" } else { "failed to generate log file" }
+    let text = hist_generate_log(vcs, root, s, span, failed)?
+    hist_detected(move text, vcs, z, failed)?
+}
+
+priv fn hist_detected(move text: str, given: str, z: HistZone, message: str) -> HistLog fails { Problem } {
+    let .Some(format) = hist_detect(text, given, z) else { fail Problem { message: message.clone() } }
+    HistLog { format, text }
+}
+
+priv fn hist_check_format_name(name: str) fails { Problem } {
+    if name.is_empty() || name == "git" || name == "hg" || name == "bzr" || name == "svn" || name == "cvs2cl" || name == "custom" { return }
+    fail Problem { message: "unsupported log format '$name' (git,svn,hg,bzr,cvs2cl,custom)" }
+}
+
+/// Gource's `--git-branch` rule: `^(?!-)[/\w.,;_=+{}\[\]-]+$`.
+priv fn hist_check_branch(b: str) fails { Problem } {
+    if b.is_empty() { return }
+    let ok = b.byte(0) != '-'
+    for i in 0..b.len() {
+        let c = b.byte(i)
+        if !(hist_is_word(c) || c == '/' || c == '.' || c == ',' || c == ';' || c == '=' || c == '+' || c == '{' || c == '}' || c == '[' || c == ']' || c == '-') { ok = false }
+    }
+    if !ok { fail Problem { message: "invalid git-branch value '$b'" } }
+}
+
+priv fn hist_read_stdin() -> str needs { std.sys.Stdio } fails { Problem } {
+    let b = std.bytes.Bytes.new()
+    loop {
+        let n = try { std.sys.Stdio.read_in(mut b)? } catch { std.sys.IoError { .. } => fail Problem { message: "unable to read log from STDIN" } }
+        if n == 0 { break }
+    }
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+// ===== Repositories and VCS commands =====
+
+priv struct HistRepo {
+    root: str
+    vcs: str
+}
+
+priv fn hist_path_kind(p: str) -> Option<std.sys.FileKind> needs { std.sys.Fs } {
+    try {
+        let real = std.sys.Fs.resolve(p)?
+        .Some(std.sys.Fs.stat(real)?.kind)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+priv fn hist_join_path(dir: str, name: str) -> str {
+    if dir.ends_with("/") { "$dir$name" } else { "$dir/$name" }
+}
+
+priv fn hist_parent_dir(p: str) -> Option<str> {
+    if p.len() <= 1 { return .None }
+    let end = if p.ends_with("/") { p.len() - 1 } else { p.len() }
+    let i = end
+    while i > 0 {
+        i -= 1
+        if p.byte(i) == '/' {
+            if i == 0 { return .Some("/") }
+            return .Some(p[0..i].clone())
+        }
+    }
+    .None
+}
+
+/// Gource's `findRepository`: the nearest directory, walking up, holding `.git` (a directory or
+/// a file), `.hg`, `.bzr` or `.svn`.
+priv fn hist_find_repo(path: str) -> Option<HistRepo> needs { std.sys.Fs } {
+    let d = try { std.sys.Fs.resolve(path)? } catch { std.sys.IoError { .. } => return .None }
+    loop {
+        let git = hist_path_kind(hist_join_path(d, ".git"))
+        if git is .Some(.Dir) || git is .Some(.File) { return .Some(HistRepo { root: d, vcs: "git" }) }
+        if hist_path_kind(hist_join_path(d, ".hg")) is .Some(.Dir) { return .Some(HistRepo { root: d, vcs: "hg" }) }
+        if hist_path_kind(hist_join_path(d, ".bzr")) is .Some(.Dir) { return .Some(HistRepo { root: d, vcs: "bzr" }) }
+        if hist_path_kind(hist_join_path(d, ".svn")) is .Some(.Dir) { return .Some(HistRepo { root: d, vcs: "svn" }) }
+        let .Some(up) = hist_parent_dir(d) else { return .None }
+        d = up
+    }
+}
+
+priv const HIST_HG_TEMPLATE: str = r"{file_adds % '{date|hgdate}|{author|person}|A|{file}\n'}{file_copies % '{date|hgdate}|{author|person}|A|{name}\n'}{file_mods % '{date|hgdate}|{author|person}|M|{file}\n'}{file_dels % '{date|hgdate}|{author|person}|D|{file}\n'}"
+
+priv fn hist_git_args(s: Settings, span: HistSpan) -> Vec<str> {
+    let args: Vec<str> = ["log", "--reverse", "--raw", "--encoding=UTF-8", "--no-renames", "--no-show-signature", "--no-color"]
+    args.push(if s.author_time { "--pretty=format:user:%aN%n%at" } else { "--pretty=format:user:%aN%n%ct" })
+    if span.start != 0 { args.push("--since=@${span.start}") }
+    if span.stop != 0 { args.push("--until=@${span.stop}") }
+    if !s.git_branch.is_empty() { args.push(s.git_branch.clone()) }
+    args
+}
+
+priv fn hist_svn_args(since: str, until: str) -> Vec<str> {
+    let a = if since.is_empty() { "1" } else { "{$since}" }
+    let b = if until.is_empty() { "HEAD" } else { "{$until}" }
+    ["log", "-r", "$a:$b", "--xml", "--verbose", "--quiet"]
+}
+
+priv fn hist_bzr_args(since: str, until: str) -> Vec<str> {
+    let a = if since.is_empty() { "1" } else { "date:$since" }
+    let b = if until.is_empty() { "-1" } else { "date:$until" }
+    ["log", "--verbose", "-r", "$a..$b", "--short", "-n0", "--forward"]
+}
+
+priv fn hist_hg_args(since: str, until: str, dir: str) -> Vec<str> {
+    let args: Vec<str> = ["log"]
+    if !since.is_empty() && !until.is_empty() {
+        args.push("--date")
+        args.push("$since to $until")
+    } else if !since.is_empty() {
+        args.push("--date")
+        args.push(">$since")
+    } else if !until.is_empty() {
+        args.push("--date")
+        args.push("<$until")
+    }
+    args.push("-r")
+    args.push("0:tip")
+    args.push("--template")
+    args.push(HIST_HG_TEMPLATE.clone())
+    args.push("-R")
+    args.push(dir.clone())
+    args
+}
+
+priv fn hist_generate_log(vcs: str, root: str, s: Settings, span: HistSpan, failed: str) -> str needs { std.sys.Fs, std.sys.Process } fails { Problem } {
+    if vcs == "git" {
+        let marker = hist_path_kind(hist_join_path(root, ".git"))
+        if !(marker is .Some(.Dir) || marker is .Some(.File)) { fail Problem { message: failed.clone() } }
+        return hist_run_vcs("git", hist_git_args(s, span), root, failed)?
+    }
+    if vcs == "hg" {
+        if !(hist_path_kind(hist_join_path(root, ".hg")) is .Some(.Dir)) { fail Problem { message: failed.clone() } }
+        return hist_run_vcs("hg", hist_hg_args(span.start_day, span.stop_day, root), "", failed)?
+    }
+    if vcs == "bzr" {
+        if !(hist_path_kind(hist_join_path(root, ".bzr")) is .Some(.Dir)) { fail Problem { message: failed.clone() } }
+        let args = hist_bzr_args(span.start_day, span.stop_day)
+        args.push(root.clone())
+        return hist_run_vcs("bzr", move args, "", failed)?
+    }
+    if vcs == "svn" {
+        if !(hist_path_kind(hist_join_path(root, ".svn")) is .Some(.Dir)) { fail Problem { message: failed.clone() } }
+        return hist_run_vcs("svn", hist_svn_args(span.start_day, span.stop_day), root, failed)?
+    }
+    fail Problem { message: failed.clone() }
+}
+
+/// Runs `program` with argument words (no shell) and returns its stdout.
+priv fn hist_run_vcs(program: str, move args: Vec<str>, cwd: str, failed: str) -> str needs { std.sys.Process } fails { Problem } {
+    let cmd = std.sys.command(program)
+    cmd.args = args
+    cmd.cwd = cwd.clone()
+    cmd.stderr = std.sys.Stream.Capture
+    let out = try {
+        std.sys.run_bytes(cmd, HIST_MAX_CAPTURE)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail Problem { message: "$failed: unable to run $program (${std.text.show(kind)})" },
+    }
+    let ok = out.status is .Code(code) && code == 0
+    if !ok {
+        let why = hist_first_line(std.text.from_utf8_lossy(out.stderr.view_of()))
+        if why.is_empty() { fail Problem { message: "$failed: $program exited with ${std.text.show(out.status)}" } }
+        fail Problem { message: "$failed: $why" }
+    }
+    std.text.from_utf8_lossy(out.stdout.view_of())
+}
+
+priv fn hist_first_line(s: str) -> str {
+    let end = s.find("\n") ?? s.len()
+    hist_trim_conf(s[0..end])
+}
+
+// ===== Format detection and parsing =====
+
+/// Line cursor with one line of push-back, like Gource's `getNextLine` and `lastline`.
+priv struct HistCur {
+    at: u64 = 0
+    back: Option<str> = .None
+}
+
+priv fn hist_take_line(mut c: HistCur, text: str) -> Option<str> {
+    if c.back.is_some() { return std.mem.replace(mut c.back, .None) }
+    let n = text.len()
+    if c.at >= n { return .None }
+    let end = text.find_from("\n", c.at) ?? n
+    let stop = if end > c.at && text.byte(end - 1) == '\r' { end - 1 } else { end }
+    let line = text[c.at..stop].clone()
+    c.at = end + 1
+    .Some(line)
+}
+
+priv fn hist_cur_done(c: HistCur, text: str) -> bool {
+    c.back.is_none() && c.at >= text.len()
+}
+
+/// Gource's `fetchLog` order: the first format whose first commit parses.
+priv fn hist_detect(text: str, given: str, z: HistZone) -> Option<HistFormat> {
+    let order: Vec<HistFormat> = if given.is_empty() {
+        [.Git, .Hg, .Bzr, .GitRaw, .Svn, .Cvs2cl, .Custom]
+    } else if given == "git" {
+        [.Git, .GitRaw]
+    } else if given == "hg" {
+        [.Hg]
+    } else if given == "bzr" {
+        [.Bzr]
+    } else if given == "svn" {
+        [.Svn]
+    } else if given == "cvs2cl" {
+        [.Cvs2cl]
+    } else if given == "custom" {
+        [.Custom]
+    } else {
+        []
+    }
+    for fm in order {
+        if hist_probe(fm, text, z) { return .Some(fm) }
+    }
+    .None
+}
+
+priv fn hist_first_char(fm: HistFormat) -> u8 {
+    match fm {
+        .Git => 'u',
+        .GitRaw => 'c',
+        .Svn => '<',
+        .Cvs2cl => '<',
+        _ => 0,
+    }
+}
+
+priv fn hist_probe(fm: HistFormat, text: str, z: HistZone) -> bool {
+    let want = hist_first_char(fm)
+    if want != 0 && (text.is_empty() || text.byte(0) != want) { return false }
+    let f = hist_no_filters()
+    let c = HistCur {}
+    hist_parse_one(fm, text, mut c, mut f, z).is_some()
+}
+
+priv fn hist_parse_one(fm: HistFormat, text: str, mut c: HistCur, mut f: HistFilters, z: HistZone) -> Option<HistCommit> {
+    match fm {
+        .Git => hist_git_commit(text, mut c, mut f),
+        .GitRaw => hist_gitraw_commit(text, mut c, mut f),
+        .Hg => hist_hg_commit(text, mut c, mut f),
+        .Bzr => hist_bzr_commit(text, mut c, mut f, z),
+        .Svn => hist_svn_commit(text, mut c, mut f),
+        .Cvs2cl => hist_cvs2cl_commit(text, mut c, mut f),
+        .Custom => hist_custom_commit(text, mut c, mut f, z),
+    }
+}
+
+priv fn hist_parse_commits(fm: HistFormat, text: str, mut f: HistFilters, z: HistZone) -> Vec<HistCommit> {
+    let out: Vec<HistCommit> = []
+    let c = HistCur {}
+    while !hist_cur_done(c, text) {
+        let r = hist_parse_one(fm, text, mut c, mut f, z)
+        match move r {
+            .Some(cm) => out.push(cm),
+            .None => {},
+        }
+    }
+    out
+}
+
+priv fn hist_action_of(c: u8) -> Action {
+    if c == 'A' { .Add } else if c == 'D' { .Delete } else { .Modify }
+}
+
+priv fn hist_action_letter(a: Action) -> u8 {
+    match a {
+        .Add => 'A',
+        .Modify => 'M',
+        .Delete => 'D',
+    }
+}
+
+/// Gource's `RCommit::addFile`: filters see the path as logged, then a root slash is prepended.
+priv fn hist_add_file(mut files: Vec<HistEntry>, path: str, action: Action, colour: Option<u32>, mut f: HistFilters) {
+    if !hist_keep_file(mut f, path) { return }
+    let p = if path.starts_with("/") { path.clone() } else { "/$path" }
+    files.push(HistEntry { action, path: p, colour })
+}
+
+/// C `atol`: optional leading whitespace and sign, then digits up to the first non-digit.
+priv fn hist_atol(s: str) -> i64 {
+    let i: u64 = 0
+    let n = s.len()
+    while i < n && (s.byte(i) == ' ' || (s.byte(i) >= 9 && s.byte(i) <= 13)) { i += 1 }
+    let neg = false
+    if i < n && (s.byte(i) == '+' || s.byte(i) == '-') {
+        neg = s.byte(i) == '-'
+        i += 1
+    }
+    let v: i64 = 0
+    while i < n && hist_is_digit(s.byte(i)) {
+        let d = (s.byte(i) - '0').to_i64()
+        if v > (std.i64.MAX - d) / 10 { return if neg { std.i64.MIN } else { std.i64.MAX } }
+        v = v * 10 + d
+        i += 1
+    }
+    if neg { 0 - v } else { v }
+}
+
+priv fn hist_is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+priv fn hist_is_alpha(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
+
+priv fn hist_is_word(c: u8) -> bool { hist_is_alpha(c) || hist_is_digit(c) || c == '_' }
+
+priv fn hist_is_hex(c: u8) -> bool { hist_is_digit(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') }
+
+priv fn hist_hex_val(c: u8) -> u64 {
+    if hist_is_digit(c) { (c - '0').to_u64() } else if c >= 'a' && c <= 'f' { (c - 'a').to_u64() + 10 } else { (c - 'A').to_u64() + 10 }
+}
+
+priv fn hist_push_hex6(mut out: std.bytes.Bytes, rgb: u32) {
+    let digits = "0123456789ABCDEF"
+    let shift: u32 = 24
+    while shift > 0 {
+        shift -= 4
+        out.push_byte(digits.byte(((rgb >> shift) & 15).to_u64()))
+    }
+}
+
+/// Gource's timestamp rule for custom logs and captions: a `-` after the first character means
+/// a date string, otherwise a unix time, where `0` must be written as `0`.
+priv fn hist_parse_log_time(t: str, z: HistZone) -> Option<i64> {
+    if t.len() > 1 && (t.find_from("-", 1) ?? HIST_NONE) != HIST_NONE {
+        let .Some(st) = hist_parse_stamp(t) else { return .None }
+        return .Some(hist_stamp_time(st, z))
+    }
+    let v = hist_atol(t)
+    if v == 0 && t != "0" { return .None }
+    .Some(v)
+}
+
+priv fn hist_strip_bom(s: str) -> str {
+    if s.len() >= 3 && s.byte(0) == 0xEF && s.byte(1) == 0xBB && s.byte(2) == 0xBF { s[3..].clone() } else { s.clone() }
+}
+
+priv fn hist_trim_conf(s: str) -> str {
+    let a: u64 = 0
+    let b = s.len()
+    while a < b && (s.byte(a) == ' ' || s.byte(a) == '\t' || s.byte(a) == '\r' || s.byte(a) == '\n') { a += 1 }
+    while b > a && (s.byte(b - 1) == ' ' || s.byte(b - 1) == '\t' || s.byte(b - 1) == '\r' || s.byte(b - 1) == '\n') { b -= 1 }
+    s[a..b].clone()
+}
+
+// ----- git (gource's `--pretty=format:user:%aN%n%ct --raw`) -----
+
+priv fn hist_git_commit(text: str, mut c: HistCur, mut f: HistFilters) -> Option<HistCommit> {
+    let cm = HistCommit {}
+    loop {
+        let .Some(line) = hist_take_line(mut c, text) else { break }
+        if line.is_empty() { break }
+        if line.starts_with("user:") {
+            cm.user = line[5..].clone()
+            let .Some(ts) = hist_take_line(mut c, text) else { return .None }
+            cm.time = hist_atol(ts)
+            if cm.time == 0 { return .None }
+            continue
+        }
+        if cm.user.is_empty() { return .None }
+        let tab = line.find("\t") ?? HIST_NONE
+        if tab == HIST_NONE || tab == 0 || tab == line.len() - 1 { continue }
+        let status = line.byte(tab - 1)
+        let file = line[tab + 1..].clone()
+        if file.len() >= 1 && file.byte(0) == '"' && file.byte(file.len() - 1) == '"' {
+            if file.len() <= 2 { continue }
+            let inner = file[1..file.len() - 1].clone()
+            file = hist_git_unquote(inner)
+        }
+        hist_add_file(mut cm.files, file, hist_action_of(status), .None, mut f)
+    }
+    if cm.user.is_empty() { return .None }
+    .Some(cm)
+}
+
+/// Undoes git's C-style path quoting (`core.quotePath`): `\\`, `\"`, `\t`, `\n` and octal bytes.
+priv fn hist_git_unquote(s: str) -> str {
+    if !s.contains("\\") { return s.clone() }
+    let b = std.bytes.Bytes.new()
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        let ch = s.byte(i)
+        if ch != '\\' || i + 1 >= n {
+            b.push_byte(ch)
+            i += 1
+            continue
+        }
+        let e = s.byte(i + 1)
+        if e >= '0' && e <= '7' {
+            let v: u64 = 0
+            let j = i + 1
+            while j < n && j < i + 4 && s.byte(j) >= '0' && s.byte(j) <= '7' {
+                v = v * 8 + (s.byte(j) - '0').to_u64()
+                j += 1
+            }
+            b.push_byte((v & 255).to_u8())
+            i = j
+            continue
+        }
+        let out: u8 = if e == 'n' { '\n' } else if e == 't' { '\t' } else if e == 'r' { '\r' } else if e == 'a' { 7 } else if e == 'b' { 8 } else if e == 'f' { 12 } else if e == 'v' { 11 } else { e }
+        b.push_byte(out)
+        i += 2
+    }
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+// ----- git raw (`git log --reverse --raw --pretty=raw`, deprecated) -----
+
+priv struct HistPerson {
+    name: str
+    time: i64
+}
+
+priv fn hist_hex_word_after(line: str, prefix: str) -> bool {
+    if !line.starts_with(prefix) || line.len() <= prefix.len() { return false }
+    let c = line.byte(prefix.len())
+    hist_is_digit(c) || (c >= 'a' && c <= 'z')
+}
+
+/// `^author (.+) <([^@>]+)@?([^>]*)> (\d+) ([-+]\d+)`, keeping the name and the time.
+priv fn hist_raw_person(line: str, prefix: str) -> Option<HistPerson> {
+    if !line.starts_with(prefix) { return .None }
+    let rest: str = line[prefix.len()..]
+    let k = rest.len()
+    while k > 1 {
+        k -= 1
+        if rest.byte(k) != '<' || rest.byte(k - 1) != ' ' || k < 2 { continue }
+        let close = rest.find_from(">", k + 1) ?? HIST_NONE
+        if close == HIST_NONE || close == k + 1 || rest.byte(k + 1) == '@' { continue }
+        let i = close + 1
+        if i >= rest.len() || rest.byte(i) != ' ' { continue }
+        i += 1
+        let ds = i
+        while i < rest.len() && hist_is_digit(rest.byte(i)) { i += 1 }
+        if i == ds || i >= rest.len() || rest.byte(i) != ' ' { continue }
+        let digits: str = rest[ds..i]
+        i += 1
+        if i + 1 >= rest.len() || !(rest.byte(i) == '+' || rest.byte(i) == '-') || !hist_is_digit(rest.byte(i + 1)) { continue }
+        return .Some(HistPerson { name: rest[0..k - 1].clone(), time: hist_atol(digits) })
+    }
+    .None
+}
+
+/// `^:[0-9]+ [0-9]+ [0-9a-z]+\.* ([0-9a-z]+)\.* ([A-Z])[ \t]+(.+)` as (status, path).
+priv fn hist_raw_file(line: str, mut status: u8) -> Option<str> {
+    let n = line.len()
+    if n == 0 || line.byte(0) != ':' { return .None }
+    let i: u64 = 1
+    for part in 0..4 {
+        let st = i
+        if part < 2 {
+            while i < n && hist_is_digit(line.byte(i)) { i += 1 }
+        } else {
+            while i < n && (hist_is_digit(line.byte(i)) || (line.byte(i) >= 'a' && line.byte(i) <= 'z')) { i += 1 }
+            if i > st { while i < n && line.byte(i) == '.' { i += 1 } }
+        }
+        if i == st || i >= n || line.byte(i) != ' ' { return .None }
+        i += 1
+    }
+    if i >= n || line.byte(i) < 'A' || line.byte(i) > 'Z' { return .None }
+    status = line.byte(i)
+    i += 1
+    let ws = i
+    while i < n && (line.byte(i) == ' ' || line.byte(i) == '\t') { i += 1 }
+    if i == ws || i >= n { return .None }
+    let path = line[i..].clone()
+    if path.len() > 2 && path.byte(0) == '"' && path.byte(path.len() - 1) == '"' {
+        let inner = path[1..path.len() - 1].clone()
+        return .Some(hist_git_unquote(inner))
+    }
+    .Some(path)
+}
+
+priv fn hist_gitraw_commit(text: str, mut c: HistCur, mut f: HistFilters) -> Option<HistCommit> {
+    let .Some(line) = hist_take_line(mut c, text) else { return .None }
+    if !hist_hex_word_after(line, "commit ") { return .None }
+    let .Some(line) = hist_take_line(mut c, text) else { return .None }
+    if !hist_hex_word_after(line, "tree ") { return .None }
+    let .Some(line) = hist_take_line(mut c, text) else { return .None }
+    while hist_hex_word_after(line, "parent ") {
+        let .Some(next) = hist_take_line(mut c, text) else { return .None }
+        line = next
+    }
+    let .Some(author) = hist_raw_person(line, "author ") else { return .None }
+    let .Some(line) = hist_take_line(mut c, text) else { return .None }
+    let .Some(committer) = hist_raw_person(line, "committer ") else { return .None }
+    let cm = HistCommit { time: committer.time, user: author.name }
+    loop {
+        let .Some(header) = hist_take_line(mut c, text) else { return .None }
+        if header.is_empty() { break }
+    }
+    loop {
+        let .Some(msg) = hist_take_line(mut c, text) else { break }
+        if msg.is_empty() { break }
+    }
+    loop {
+        let .Some(fl) = hist_take_line(mut c, text) else { break }
+        if fl.is_empty() { break }
+        if fl.starts_with("commit ") {
+            c.back = .Some(fl)
+            break
+        }
+        let status: u8 = 0
+        if hist_raw_file(fl, mut status) is .Some(path) { hist_add_file(mut cm.files, path, hist_action_of(status), .None, mut f) }
+    }
+    .Some(cm)
+}
+
+// ----- Mercurial (gource.style: `{date|hgdate}|{author|person}|A|{file}`) -----
+
+priv struct HistRow {
+    time_text: str
+    user: str
+    action: u8
+    path: str
+    colour: Option<u32> = .None
+}
+
+/// `^([0-9]+) -?[0-9]+\|([^|]+)\|([ADM]?)\|(.+)$`
+priv fn hist_hg_row(line: str) -> Option<HistRow> {
+    let n = line.len()
+    let i: u64 = 0
+    while i < n && hist_is_digit(line.byte(i)) { i += 1 }
+    if i == 0 || i >= n || line.byte(i) != ' ' { return .None }
+    let ts: str = line[0..i].clone()
+    i += 1
+    if i < n && line.byte(i) == '-' { i += 1 }
+    let ds = i
+    while i < n && hist_is_digit(line.byte(i)) { i += 1 }
+    if i == ds || i >= n || line.byte(i) != '|' { return .None }
+    i += 1
+    let us = i
+    while i < n && line.byte(i) != '|' { i += 1 }
+    if i == us || i >= n { return .None }
+    let user: str = line[us..i].clone()
+    i += 1
+    let action: u8 = 0
+    if i < n && (line.byte(i) == 'A' || line.byte(i) == 'D' || line.byte(i) == 'M') {
+        action = line.byte(i)
+        i += 1
+    }
+    if i >= n || line.byte(i) != '|' { return .None }
+    i += 1
+    if i >= n { return .None }
+    .Some(HistRow { time_text: ts, user, action, path: line[i..].clone() })
+}
+
+priv fn hist_hg_commit(text: str, mut c: HistCur, mut f: HistFilters) -> Option<HistCommit> {
+    let cm = HistCommit {}
+    loop {
+        let .Some(line) = hist_take_line(mut c, text) else { break }
+        let .Some(row) = hist_hg_row(line) else { break }
+        let ts = hist_atol(row.time_text)
+        if cm.files.is_empty() {
+            cm.time = ts
+            cm.user = row.user.clone()
+        } else if cm.time != ts || cm.user != row.user {
+            c.back = .Some(line)
+            break
+        }
+        let action = if row.action == 0 { 'A' } else { row.action }
+        hist_add_file(mut cm.files, row.path, hist_action_of(action), .None, mut f)
+    }
+    if cm.files.is_empty() { .None } else { .Some(cm) }
+}
+
+// ----- Custom (`timestamp|user|A|path|colour`) -----
+
+/// `^(?:\xEF\xBB\xBF)?([^|]+)\|([^|]*)\|([ADM]?)\|([^|]+)(?:\|#?([a-fA-F0-9]{6}))?`
+priv fn hist_custom_row(raw: str) -> Option<HistRow> {
+    let line = hist_strip_bom(raw)
+    let n = line.len()
+    let i: u64 = 0
+    while i < n && line.byte(i) != '|' { i += 1 }
+    if i == 0 || i >= n { return .None }
+    let ts: str = line[0..i].clone()
+    i += 1
+    let us = i
+    while i < n && line.byte(i) != '|' { i += 1 }
+    if i >= n { return .None }
+    let user: str = line[us..i].clone()
+    i += 1
+    let action: u8 = 0
+    if i < n && (line.byte(i) == 'A' || line.byte(i) == 'D' || line.byte(i) == 'M') {
+        action = line.byte(i)
+        i += 1
+    }
+    if i >= n || line.byte(i) != '|' { return .None }
+    i += 1
+    let ps = i
+    while i < n && line.byte(i) != '|' { i += 1 }
+    if i == ps { return .None }
+    let path: str = line[ps..i].clone()
+    let colour: Option<u32> = .None
+    if i < n && line.byte(i) == '|' {
+        let h = i + 1
+        if h < n && line.byte(h) == '#' { h += 1 }
+        if h + 6 <= n {
+            let v: u64 = 0
+            let ok = true
+            for k in h..h + 6 {
+                if !hist_is_hex(line.byte(k)) { ok = false } else { v = v * 16 + hist_hex_val(line.byte(k)) }
+            }
+            if ok { colour = .Some(v.to_u32()) }
+        }
+    }
+    .Some(HistRow { time_text: ts, user, action, path, colour })
+}
+
+priv fn hist_custom_commit(text: str, mut c: HistCur, mut f: HistFilters, z: HistZone) -> Option<HistCommit> {
+    let cm = HistCommit {}
+    loop {
+        let .Some(line) = hist_take_line(mut c, text) else { break }
+        let .Some(row) = hist_custom_row(line) else { break }
+        let .Some(ts) = hist_parse_log_time(row.time_text, z) else { break }
+        let user = if row.user.is_empty() { "Unknown" } else { row.user.clone() }
+        if cm.files.is_empty() {
+            cm.time = ts
+            cm.user = user
+        } else if cm.time != ts || cm.user != user {
+            c.back = .Some(line)
+            break
+        }
+        let action = if row.action == 0 { 'A' } else { row.action }
+        hist_add_file(mut cm.files, row.path, hist_action_of(action), row.colour, mut f)
+    }
+    if cm.files.is_empty() { .None } else { .Some(cm) }
+}
+
+// ----- Bazaar (`bzr log --verbose --short -n0 --forward`) -----
+
+/// `^ *([\d.]+) (.+)\t(\d{4})-(\d+)-(\d+)(?: \{[^}]+})?(?: \[merge\])?$`
+priv fn hist_bzr_head(line: str, z: HistZone) -> Option<HistCommit> {
+    let n = line.len()
+    let i: u64 = 0
+    while i < n && line.byte(i) == ' ' { i += 1 }
+    let rs = i
+    while i < n && (hist_is_digit(line.byte(i)) || line.byte(i) == '.') { i += 1 }
+    if i == rs || i >= n || line.byte(i) != ' ' { return .None }
+    let ns = i + 1
+    let t = n
+    while t > ns + 1 {
+        t -= 1
+        if line.byte(t) != '\t' { continue }
+        let rest: str = line[t + 1..]
+        if hist_bzr_date(rest) is .Some(d) {
+            return .Some(HistCommit { time: hist_local_time(z, hist_timegm(d.y, d.mo, d.d, 0, 0, 0)), user: line[ns..t].clone() })
+        }
+    }
+    .None
+}
+
+priv fn hist_bzr_date(s: str) -> Option<HistFields> {
+    let n = s.len()
+    if n < 8 { return .None }
+    for k in 0..4 { if !hist_is_digit(s.byte(k)) { return .None } }
+    if s.byte(4) != '-' { return .None }
+    let i: u64 = 5
+    let ms = i
+    while i < n && hist_is_digit(s.byte(i)) { i += 1 }
+    if i == ms || i >= n || s.byte(i) != '-' { return .None }
+    let mo = hist_atol(s[ms..i])
+    i += 1
+    let ds = i
+    while i < n && hist_is_digit(s.byte(i)) { i += 1 }
+    if i == ds { return .None }
+    let d = hist_atol(s[ds..i])
+    if i + 1 < n && s.byte(i) == ' ' && s.byte(i + 1) == '{' {
+        let close = s.find_from("}", i + 2) ?? HIST_NONE
+        if close == HIST_NONE || close == i + 2 { return .None }
+        i = close + 1
+    }
+    if s[i..] == " [merge]" { i = n }
+    if i != n { return .None }
+    .Some(HistFields { y: hist_atol(s[0..4]), mo, d })
+}
+
+priv fn hist_bzr_commit(text: str, mut c: HistCur, mut f: HistFilters, z: HistZone) -> Option<HistCommit> {
+    let .Some(line) = hist_take_line(mut c, text) else { return .None }
+    let .Some(cm) = hist_bzr_head(line, z) else { return .None }
+    loop {
+        let .Some(fl) = hist_take_line(mut c, text) else { break }
+        if fl.is_empty() { break }
+        let n = fl.len()
+        let i: u64 = 0
+        while i < n && fl.byte(i) == ' ' { i += 1 }
+        if i + 3 >= n { continue }
+        let a = fl.byte(i)
+        if !(a == 'A' || a == 'M' || a == 'D' || a == 'R') || fl.byte(i + 1) != ' ' || fl.byte(i + 2) != ' ' { continue }
+        if fl.byte(n - 1) == '/' { continue }
+        hist_add_file(mut cm.files, fl[i + 3..].clone(), hist_action_of(a), .None, mut f)
+    }
+    .Some(cm)
+}
+
+// ----- XML logs (svn, cvs2cl) -----
+
+/// A flat XML tree: element `i` has `names[i]`, `parents[i]` (`HIST_NONE` at the top) and trimmed text.
+priv struct HistXml {
+    names: Vec<str> = []
+    parents: Vec<u64> = []
+    texts: Vec<str> = []
+    attr_of: Vec<u64> = []
+    attr_names: Vec<str> = []
+    attr_values: Vec<str> = []
+}
+
+priv fn hist_xml_decode(move s: str) -> str {
+    if !s.contains("&") { return s }
+    let out = std.bytes.Bytes.new()
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        let ch = s.byte(i)
+        if ch != '&' {
+            out.push_byte(ch)
+            i += 1
+            continue
+        }
+        let semi = s.find_from(";", i) ?? HIST_NONE
+        if semi == HIST_NONE || semi - i > 10 {
+            out.push_byte(ch)
+            i += 1
+            continue
+        }
+        let ent: str = s[i + 1..semi]
+        if ent == "amp" { out.push_byte('&') } else if ent == "lt" { out.push_byte('<') } else if ent == "gt" { out.push_byte('>') } else if ent == "quot" { out.push_byte('"') } else if ent == "apos" { out.push_byte('\'') } else if ent.starts_with("#") {
+            let v: u64 = 0
+            if ent.starts_with("#x") || ent.starts_with("#X") {
+                for k in 2..ent.len() { v = v * 16 + hist_hex_val(ent.byte(k)) }
+            } else {
+                for k in 1..ent.len() { v = v * 10 + (ent.byte(k) - '0').to_u64() }
+            }
+            hist_push_utf8(mut out, v)
+        } else {
+            out.push_str(s[i..semi + 1])
+        }
+        i = semi + 1
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn hist_push_utf8(mut out: std.bytes.Bytes, v: u64) {
+    if v < 0x80 {
+        out.push_byte(v.to_u8())
+    } else if v < 0x800 {
+        out.push_byte((0xC0 | (v >> 6)).to_u8())
+        out.push_byte((0x80 | (v & 63)).to_u8())
+    } else if v < 0x10000 {
+        out.push_byte((0xE0 | (v >> 12)).to_u8())
+        out.push_byte((0x80 | ((v >> 6) & 63)).to_u8())
+        out.push_byte((0x80 | (v & 63)).to_u8())
+    } else if v < 0x110000 {
+        out.push_byte((0xF0 | (v >> 18)).to_u8())
+        out.push_byte((0x80 | ((v >> 12) & 63)).to_u8())
+        out.push_byte((0x80 | ((v >> 6) & 63)).to_u8())
+        out.push_byte((0x80 | (v & 63)).to_u8())
+    }
+}
+
+priv fn hist_is_space(c: u8) -> bool { c == ' ' || c == '\t' || c == '\n' || c == '\r' }
+
+priv fn hist_xml_parse(s: str) -> Option<HistXml> {
+    let x = HistXml {}
+    let stack: Vec<u64> = []
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        if s.byte(i) != '<' {
+            let end = s.find_from("<", i) ?? n
+            if stack.len() > 0 {
+                let top = stack[stack.len() - 1]
+                x.texts[top].push(hist_xml_decode(s[i..end].clone()))
+            }
+            i = end
+            continue
+        }
+        if s[i..].starts_with("<!--") {
+            let end = s.find_from("-->", i + 4) ?? HIST_NONE
+            if end == HIST_NONE { return .None }
+            i = end + 3
+            continue
+        }
+        if s[i..].starts_with("<![CDATA[") {
+            let end = s.find_from("]]>", i + 9) ?? HIST_NONE
+            if end == HIST_NONE { return .None }
+            if stack.len() > 0 {
+                let top = stack[stack.len() - 1]
+                x.texts[top].push(s[i + 9..end])
+            }
+            i = end + 3
+            continue
+        }
+        if i + 1 < n && (s.byte(i + 1) == '?' || s.byte(i + 1) == '!') {
+            let end = s.find_from(">", i) ?? HIST_NONE
+            if end == HIST_NONE { return .None }
+            i = end + 1
+            continue
+        }
+        if i + 1 < n && s.byte(i + 1) == '/' {
+            let end = s.find_from(">", i) ?? HIST_NONE
+            if end == HIST_NONE || stack.len() == 0 { return .None }
+            let name = hist_trim_conf(s[i + 2..end])
+            let top = stack.pop() ?? HIST_NONE
+            if top == HIST_NONE || x.names[top] != name { return .None }
+            i = end + 1
+            continue
+        }
+        i += 1
+        let ns = i
+        while i < n && !hist_is_space(s.byte(i)) && s.byte(i) != '/' && s.byte(i) != '>' { i += 1 }
+        if i == ns { return .None }
+        let el = x.names.len()
+        x.names.push(s[ns..i].clone())
+        x.parents.push(if stack.len() > 0 { stack[stack.len() - 1] } else { HIST_NONE })
+        x.texts.push("")
+        let closed = false
+        loop {
+            while i < n && hist_is_space(s.byte(i)) { i += 1 }
+            if i >= n { return .None }
+            let ch = s.byte(i)
+            if ch == '>' {
+                i += 1
+                break
+            }
+            if ch == '/' {
+                if i + 1 >= n || s.byte(i + 1) != '>' { return .None }
+                closed = true
+                i += 2
+                break
+            }
+            let an = i
+            while i < n && !hist_is_space(s.byte(i)) && s.byte(i) != '=' && s.byte(i) != '>' && s.byte(i) != '/' { i += 1 }
+            if i == an { return .None }
+            let aname: str = s[an..i].clone()
+            while i < n && hist_is_space(s.byte(i)) { i += 1 }
+            if i >= n || s.byte(i) != '=' { return .None }
+            i += 1
+            while i < n && hist_is_space(s.byte(i)) { i += 1 }
+            if i >= n || !(s.byte(i) == '"' || s.byte(i) == '\'') { return .None }
+            let q = s.byte(i)
+            let vs = i + 1
+            let ve = vs
+            while ve < n && s.byte(ve) != q { ve += 1 }
+            if ve >= n { return .None }
+            x.attr_of.push(el)
+            x.attr_names.push(aname)
+            x.attr_values.push(hist_xml_decode(s[vs..ve].clone()))
+            i = ve + 1
+        }
+        if !closed { stack.push(el) }
+    }
+    if stack.len() > 0 { return .None }
+    for t in mut x.texts { t = hist_trim_conf(t) }
+    .Some(x)
+}
+
+priv fn hist_xml_child(x: HistXml, parent: u64, name: str) -> u64 {
+    for j in 0..x.names.len() {
+        if x.parents[j] == parent && x.names[j] == name { return j }
+    }
+    HIST_NONE
+}
+
+priv fn hist_xml_attr(x: HistXml, el: u64, name: str) -> Option<str> {
+    for k in 0..x.attr_of.len() {
+        if x.attr_of[k] == el && x.attr_names[k] == name { return .Some(x.attr_values[k].clone()) }
+    }
+    .None
+}
+
+/// Gource's framing: an entry starts on a line beginning `<tag` (after an optional `<?xml`
+/// preamble) and ends at a line beginning `</tag>`.
+priv fn hist_xml_entry(text: str, mut c: HistCur, tag: str) -> Option<HistXml> {
+    let open = "<$tag"
+    let close = "</$tag>"
+    let .Some(line) = hist_take_line(mut c, text) else { return .None }
+    let first = line
+    if !first.starts_with(open) {
+        if !(first.starts_with("<?xml") || first.starts_with("<xml")) { return .None }
+        loop {
+            let .Some(next) = hist_take_line(mut c, text) else { return .None }
+            if next.starts_with(open) {
+                first = next
+                break
+            }
+        }
+    }
+    let buf = first
+    buf.push("\n")
+    loop {
+        let .Some(next) = hist_take_line(mut c, text) else { return .None }
+        buf.push(next)
+        buf.push("\n")
+        if next.starts_with(close) { break }
+    }
+    hist_xml_parse(buf)
+}
+
+/// The first `YYYY-MM-DDTHH:MM:SS` in `s` (followed by `Z` when `zulu`), as UTC seconds.
+priv fn hist_find_iso(s: str, zulu: bool) -> Option<i64> {
+    let n = s.len()
+    let need: u64 = if zulu { 20 } else { 19 }
+    if n < need { return .None }
+    for i in 0..n - need + 1 {
+        let ok = true
+        for k in 0..19 {
+            let ch = s.byte(i + k)
+            let want_sep: u8 = if k == 4 || k == 7 { '-' } else if k == 10 { 'T' } else if k == 13 || k == 16 { ':' } else { 0 }
+            if want_sep != 0 { if ch != want_sep { ok = false } } else if !hist_is_digit(ch) { ok = false }
+        }
+        if zulu && s.byte(i + 19) != 'Z' { ok = false }
+        if ok {
+            let num: str = s[i..i + 19]
+            return .Some(hist_timegm(hist_atol(num[0..4]), hist_atol(num[5..7]), hist_atol(num[8..10]), hist_atol(num[11..13]), hist_atol(num[14..16]), hist_atol(num[17..19])))
+        }
+    }
+    .None
+}
+
+priv fn hist_svn_commit(text: str, mut c: HistCur, mut f: HistFilters) -> Option<HistCommit> {
+    let .Some(x) = hist_xml_entry(text, mut c, "logentry") else { return .None }
+    let le = hist_xml_child(x, HIST_NONE, "logentry")
+    if le == HIST_NONE { return .None }
+    let de = hist_xml_child(x, le, "date")
+    if de == HIST_NONE { return .None }
+    let .Some(time) = hist_find_iso(x.texts[de], false) else { return .None }
+    let cm = HistCommit { time }
+    let ae = hist_xml_child(x, le, "author")
+    if ae != HIST_NONE { cm.user = if x.texts[ae].is_empty() { "Unknown" } else { x.texts[ae].clone() } }
+    let pe = hist_xml_child(x, le, "paths")
+    if pe == HIST_NONE { return .Some(cm) }
+    let first = hist_xml_child(x, pe, "path")
+    if first == HIST_NONE { return .Some(cm) }
+    for j in first..x.names.len() {
+        if x.parents[j] != pe { continue }
+        let .Some(action) = hist_xml_attr(x, j, "action") else { continue }
+        let is_dir = (hist_xml_attr(x, j, "kind") ?? "") == "dir"
+        if is_dir && action != "D" { continue }
+        let file = x.texts[j].clone()
+        if file.is_empty() || action.is_empty() { continue }
+        if is_dir && !file.ends_with("/") { file.push("/") }
+        hist_add_file(mut cm.files, file, hist_action_of(action.byte(0)), .None, mut f)
+    }
+    .Some(cm)
+}
+
+priv fn hist_cvs2cl_commit(text: str, mut c: HistCur, mut f: HistFilters) -> Option<HistCommit> {
+    let .Some(x) = hist_xml_entry(text, mut c, "entry") else { return .None }
+    let le = hist_xml_child(x, HIST_NONE, "entry")
+    if le == HIST_NONE { return .None }
+    let de = hist_xml_child(x, le, "isoDate")
+    if de == HIST_NONE { return .None }
+    let .Some(time) = hist_find_iso(x.texts[de], true) else { return .None }
+    let cm = HistCommit { time }
+    let ae = hist_xml_child(x, le, "author")
+    if ae != HIST_NONE { cm.user = if x.texts[ae].is_empty() { "Unknown" } else { x.texts[ae].clone() } }
+    let first = hist_xml_child(x, le, "file")
+    if first == HIST_NONE { return .Some(cm) }
+    for j in first..x.names.len() {
+        if x.parents[j] != le { continue }
+        let name = hist_xml_child(x, j, "name")
+        let state = hist_xml_child(x, j, "cvsstate")
+        if name == HIST_NONE || state == HIST_NONE || x.texts[name].is_empty() { continue }
+        let action: Action = if x.texts[state] == "dead" { .Delete } else { .Modify }
+        hist_add_file(mut cm.files, x.texts[name], action, .None, mut f)
+    }
+    .Some(cm)
+}
+
+// ===== Filters =====
+
+priv struct HistFilters {
+    file_hide: Vec<HistRegex> = []
+    file_show: Vec<HistRegex> = []
+    user_hide: Vec<HistRegex> = []
+    user_show: Vec<HistRegex> = []
+    files: Map<str, bool> = Map.new()
+    users: Map<str, bool> = Map.new()
+}
+
+priv fn hist_no_filters() -> HistFilters { HistFilters {} }
+
+priv fn hist_compile_list(patterns: Vec<str>, what: str) -> Vec<HistRegex> fails { Problem } {
+    let out: Vec<HistRegex> = []
+    for p in patterns {
+        let r = try { hist_rx_compile(p)? } catch { HistRxError { msg } => fail Problem { message: "invalid $what regular expression '$p': $msg" } }
+        out.push(r)
+    }
+    out
+}
+
+priv fn hist_compile_filters(s: Settings) -> HistFilters fails { Problem } {
+    HistFilters {
+        file_hide: hist_compile_list(s.file_filter, "file-filter")?,
+        file_show: hist_compile_list(s.file_show_filter, "file-show-filter")?,
+        user_hide: hist_compile_list(s.user_filter, "user-filter")?,
+        user_show: hist_compile_list(s.user_show_filter, "user-show-filter")?,
+    }
+}
+
+/// Hidden when any hide filter matches; shown only when every show filter matches.
+priv fn hist_passes(hide: Vec<HistRegex>, show: Vec<HistRegex>, s: str) -> bool {
+    for r in hide { if hist_rx_match(r, s) { return false } }
+    for r in show { if !hist_rx_match(r, s) { return false } }
+    true
+}
+
+priv fn hist_keep_file(mut f: HistFilters, path: str) -> bool {
+    if f.file_hide.is_empty() && f.file_show.is_empty() { return true }
+    if f.files.lookup(path) is .Some(v) { return v }
+    let keep = hist_passes(f.file_hide, f.file_show, path)
+    f.files.insert(path.clone(), keep)
+    keep
+}
+
+priv fn hist_keep_user(mut f: HistFilters, user: str) -> bool {
+    if f.user_hide.is_empty() && f.user_show.is_empty() { return true }
+    if f.users.lookup(user) is .Some(v) { return v }
+    let keep = hist_passes(f.user_hide, f.user_show, user)
+    f.users.insert(user.clone(), keep)
+    keep
+}
+
+// ===== Captions =====
+
+priv fn hist_read_captions(path: str, z: HistZone, first: i64) -> Vec<Caption> needs { std.sys.Fs } fails { Problem } {
+    if path.is_empty() { return [] }
+    let bytes = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => fail Problem { message: "unable to read caption file '$path'" } }
+    let text = std.text.from_utf8_lossy(bytes.view_of())
+    hist_captions_of(text, z, first)
+}
+
+/// Gource's `loadCaptions`: `timestamp|caption` lines, dropping captions before the first commit
+/// or before the previous caption.
+priv fn hist_captions_of(text: str, z: HistZone, first: i64) -> Vec<Caption> {
+    let out: Vec<Caption> = []
+    let last: i64 = 0
+    let c = HistCur {}
+    loop {
+        let .Some(raw) = hist_take_line(mut c, text) else { break }
+        let line = hist_strip_bom(hist_trim_conf(raw))
+        let bar = line.find("|") ?? HIST_NONE
+        if bar == HIST_NONE || bar == 0 || bar + 1 >= line.len() { continue }
+        let .Some(time) = hist_parse_log_time(line[0..bar], z) else { continue }
+        if time < first || time < last { continue }
+        last = time
+        out.push(Caption { time, text: line[bar + 1..].clone() })
+    }
+    out
+}
+
+// ===== Dates =====
+
+@derive(Copy)
+priv struct HistFields {
+    y: i64
+    mo: i64
+    d: i64
+    h: i64 = 0
+    mi: i64 = 0
+    sec: i64 = 0
+}
+
+/// A parsed Gource date: zone 0 is local time, 1 is UTC (`Z`), 2 is a fixed offset `off`.
+@derive(Copy)
+priv struct HistStamp {
+    at: HistFields
+    zone: u8 = 0
+    off: i64 = 0
+}
+
+priv fn hist_digits_at(s: str, i: u64, count: u64) -> Option<i64> {
+    if i + count > s.len() { return .None }
+    let v: i64 = 0
+    for k in i..i + count {
+        if !hist_is_digit(s.byte(k)) { return .None }
+        v = v * 10 + (s.byte(k) - '0').to_i64()
+    }
+    .Some(v)
+}
+
+/// `(\d{1,2}):(\d{2})(?::(\d{2}(?:\.\d+)?))?` at `i`: the fields and the end index.
+priv fn hist_parse_hms(s: str, i: u64, mut at: HistFields) -> u64 {
+    let n = s.len()
+    let j = i
+    while j < n && j < i + 2 && hist_is_digit(s.byte(j)) { j += 1 }
+    if j == i || j >= n || s.byte(j) != ':' { return HIST_NONE }
+    let .Some(mi) = hist_digits_at(s, j + 1, 2) else { return HIST_NONE }
+    at.h = hist_atol(s[i..j])
+    at.mi = mi
+    let k = j + 3
+    if k < n && s.byte(k) == ':' {
+        if hist_digits_at(s, k + 1, 2) is .Some(sec) {
+            at.sec = sec
+            k += 3
+            if k + 1 < n && s.byte(k) == '.' && hist_is_digit(s.byte(k + 1)) {
+                k += 1
+                while k < n && hist_is_digit(s.byte(k)) { k += 1 }
+            }
+        }
+    }
+    k
+}
+
+/// Gource's `parseDateTime` grammar:
+/// `^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{1,2}):(\d{2})(?::(\d{2}(?:\.\d+)?))?)?(Z| ?([+-])(\d{1,2})(?::?(\d{2}))?)?$`
+priv fn hist_parse_stamp(s: str) -> Option<HistStamp> {
+    let n = s.len()
+    let .Some(y) = hist_digits_at(s, 0, 4) else { return .None }
+    let .Some(mo) = hist_digits_at(s, 5, 2) else { return .None }
+    let .Some(d) = hist_digits_at(s, 8, 2) else { return .None }
+    if s.byte(4) != '-' || s.byte(7) != '-' { return .None }
+    let st = HistStamp { at: HistFields { y, mo, d } }
+    let i: u64 = 10
+    if i < n && (s.byte(i) == 'T' || s.byte(i) == ' ') {
+        let t = HistFields { y, mo, d }
+        let end = hist_parse_hms(s, i + 1, mut t)
+        if end != HIST_NONE {
+            st.at = t
+            i = end
+        }
+    }
+    if i < n && s.byte(i) == 'Z' {
+        st.zone = 1
+        i += 1
+    } else if i < n {
+        let j = i
+        if s.byte(j) == ' ' { j += 1 }
+        if j >= n || !(s.byte(j) == '+' || s.byte(j) == '-') { return .None }
+        let neg = s.byte(j) == '-'
+        j += 1
+        let ds = j
+        while j < n && hist_is_digit(s.byte(j)) { j += 1 }
+        let count = j - ds
+        let hours: i64 = 0
+        let mins: i64 = 0
+        if j < n && s.byte(j) == ':' {
+            if count < 1 || count > 2 { return .None }
+            hours = hist_atol(s[ds..j])
+            let .Some(m) = hist_digits_at(s, j + 1, 2) else { return .None }
+            mins = m
+            j += 3
+        } else if count == 1 || count == 2 {
+            hours = hist_atol(s[ds..j])
+        } else if count == 3 || count == 4 {
+            hours = hist_atol(s[ds..j - 2])
+            mins = hist_atol(s[j - 2..j])
+        } else {
+            return .None
+        }
+        st.zone = 2
+        st.off = (hours * 3600 + mins * 60) * (if neg { -1 } else { 1 })
+        i = j
+    }
+    if i != n { return .None }
+    .Some(st)
+}
+
+priv fn hist_stamp_time(st: HistStamp, z: HistZone) -> i64 {
+    let base = hist_timegm(st.at.y, st.at.mo, st.at.d, st.at.h, st.at.mi, st.at.sec)
+    if st.zone == 1 { base } else if st.zone == 2 { base - st.off } else { hist_local_time(z, base) }
+}
+
+priv fn hist_pad(v: i64, width: u64) -> str {
+    let s = "$v"
+    while s.len() < width { s = "0$s" }
+    s
+}
+
+priv fn hist_day_text(f: HistFields) -> str { "${hist_pad(f.y, 4)}-${hist_pad(f.mo, 2)}-${hist_pad(f.d, 2)}" }
+
+/// The typed date as git reads it: `YYYY-MM-DD HH:MM:SS` plus `+HHMM` when a zone was given.
+priv fn hist_stamp_text(st: HistStamp) -> str {
+    let s = "${hist_day_text(st.at)} ${hist_pad(st.at.h, 2)}:${hist_pad(st.at.mi, 2)}:${hist_pad(st.at.sec, 2)}"
+    if st.zone == 1 { s.push(" +0000") }
+    if st.zone == 2 {
+        let a = if st.off < 0 { 0 - st.off } else { st.off }
+        let sign = if st.off < 0 { "-" } else { "+" }
+        s.push(" $sign${hist_pad(a / 3600, 2)}${hist_pad((a % 3600) / 60, 2)}")
+    }
+    s
+}
+
+/// Gource's `%Y-%m-%d` for svn, hg and bzr ranges; a stop date with a time rounds up a day.
+priv fn hist_stamp_day(st: HistStamp, round_up: bool) -> str {
+    if round_up && (st.at.h > 0 || st.at.mi > 0 || st.at.sec > 0) {
+        return hist_day_text(hist_civil(hist_days_from_civil(st.at.y, st.at.mo, st.at.d) + 1))
+    }
+    hist_day_text(st.at)
+}
+
+priv fn hist_sh_quote(s: str) -> str {
+    let safe = !s.is_empty()
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if !(hist_is_word(c) || c == '/' || c == '.' || c == '-' || c == ':' || c == '+' || c == '@' || c == '=' || c == ',') { safe = false }
+    }
+    if safe { return s.clone() }
+    "'${s.replace("'", "'\\''")}'"
+}
+
+priv fn hist_floor_div(a: i64, b: i64) -> i64 {
+    let q = a / b
+    if (a % b != 0) && ((a < 0) != (b < 0)) { q - 1 } else { q }
+}
+
+priv fn hist_floor_mod(a: i64, b: i64) -> i64 { a - hist_floor_div(a, b) * b }
+
+/// Days since 1970-01-01 of a proleptic Gregorian date (month may be out of range).
+priv fn hist_days_from_civil(y0: i64, m0: i64, d: i64) -> i64 {
+    let y = y0 + hist_floor_div(m0 - 1, 12)
+    let m = hist_floor_mod(m0 - 1, 12) + 1
+    let yy = if m <= 2 { y - 1 } else { y }
+    let era = hist_floor_div(yy, 400)
+    let yoe = yy - era * 400
+    let mp = if m > 2 { m - 3 } else { m + 9 }
+    let doy = (153 * mp + 2) / 5
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146097 + doe - 719468 + d - 1
+}
+
+priv fn hist_civil(days: i64) -> HistFields {
+    let z = days + 719468
+    let era = hist_floor_div(z, 146097)
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    let y = yoe + era * 400 + (if m <= 2 { 1 } else { 0 })
+    HistFields { y, mo: m, d }
+}
+
+priv fn hist_timegm(y: i64, mo: i64, d: i64, h: i64, mi: i64, sec: i64) -> i64 {
+    hist_days_from_civil(y, mo, d) * 86400 + h * 3600 + mi * 60 + sec
+}
+
+priv fn hist_utc_fields(t: i64) -> HistFields {
+    let days = hist_floor_div(t, 86400)
+    let rem = t - days * 86400
+    let f = hist_civil(days)
+    f.h = rem / 3600
+    f.mi = (rem % 3600) / 60
+    f.sec = rem % 60
+    f
+}
+
+// ===== Time zones (TZif files and POSIX TZ rules) =====
+
+@derive(Copy)
+priv struct HistWhen {
+    kind: u8 = 0
+    m: i64 = 0
+    w: i64 = 0
+    d: i64 = 0
+    at: i64 = 7200
+}
+
+priv struct HistRule {
+    std_off: i64 = 0
+    dst_off: i64 = 0
+    dst: bool = false
+    start: HistWhen = HistWhen {}
+    end: HistWhen = HistWhen {}
+}
+
+priv struct HistZone {
+    times: Vec<i64> = []
+    kinds: Vec<u64> = []
+    offs: Vec<i64> = []
+    rule: HistRule = HistRule {}
+    has_rule: bool = false
+}
+
+priv fn hist_utc_zone() -> HistZone { HistZone {} }
+
+priv const HIST_ZONE_DIRS: [str; 4] = ["/usr/share/zoneinfo/", "/var/db/timezone/zoneinfo/", "/usr/lib/zoneinfo/", "/usr/share/lib/zoneinfo/"]
+
+/// The local zone as `localtime` sees it: `TZ` (a zone file, a zone name or a POSIX rule), or
+/// `/etc/localtime`; UTC when neither reads.
+priv fn hist_load_zone() -> HistZone needs { std.sys.Fs, std.sys.Env } {
+    let .Some(tz) = std.sys.Env.var("TZ") else { return hist_zone_file("/etc/localtime") ?? hist_utc_zone() }
+    if tz.is_empty() { return hist_utc_zone() }
+    let name = if tz.starts_with(":") { tz[1..].clone() } else { tz.clone() }
+    if name.starts_with("/") { return hist_zone_file(name) ?? hist_utc_zone() }
+    if !name.contains("..") {
+        for dir in HIST_ZONE_DIRS {
+            if hist_zone_file("$dir$name") is .Some(z) { return z }
+        }
+    }
+    let r = HistRule {}
+    if hist_posix_rule(name, mut r) { return HistZone { rule: r, has_rule: true } }
+    hist_utc_zone()
+}
+
+priv fn hist_zone_file(path: str) -> Option<HistZone> needs { std.sys.Fs } {
+    let bytes: Vec<u8> = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => return .None }
+    hist_parse_tzif(bytes)
+}
+
+priv fn hist_be(b: Vec<u8>, at: u64, size: u64) -> i64 {
+    let v: u64 = 0
+    for k in at..at + size { v = (v << 8) | b[k].to_u64() }
+    if size == 4 { v.to_u32().to_i32().to_i64() } else { v.to_i64() }
+}
+
+/// RFC 8536 TZif (v1 or the v2+ 64-bit block and its POSIX footer).
+priv fn hist_parse_tzif(b: Vec<u8>) -> Option<HistZone> {
+    if b.len() < 44 || b[0] != 'T' || b[1] != 'Z' || b[2] != 'i' || b[3] != 'f' { return .None }
+    let p: u64 = 0
+    let size: u64 = 4
+    if b[4] >= '2' {
+        let v1 = hist_tzif_block_len(b, 0, 4)
+        p = 44 + v1
+        if p + 44 > b.len() { return .None }
+        size = 8
+    }
+    let timecnt = hist_be(b, p + 32, 4).to_u64()
+    let typecnt = hist_be(b, p + 36, 4).to_u64()
+    let q = p + 44
+    let end = q + hist_tzif_block_len(b, p, size)
+    if end > b.len() || typecnt == 0 { return .None }
+    let z = HistZone {}
+    for i in 0..timecnt { z.times.push(hist_be(b, q + i * size, size)) }
+    let ki = q + timecnt * size
+    for i in 0..timecnt { z.kinds.push(b[ki + i].to_u64()) }
+    let ti = ki + timecnt
+    for i in 0..typecnt { z.offs.push(hist_be(b, ti + i * 6, 4)) }
+    for k in z.kinds { if k >= typecnt { return .None } }
+    if size == 8 && end < b.len() && b[end] == '\n' {
+        let stop = end + 1
+        while stop < b.len() && b[stop] != '\n' { stop += 1 }
+        let footer = std.text.from_utf8_lossy(b.view_of()[end + 1..stop])
+        let r = HistRule {}
+        if hist_posix_rule(footer, mut r) {
+            z.rule = r
+            z.has_rule = true
+        }
+    }
+    .Some(z)
+}
+
+priv fn hist_tzif_block_len(b: Vec<u8>, p: u64, size: u64) -> u64 {
+    let isutcnt = hist_be(b, p + 20, 4).to_u64()
+    let isstdcnt = hist_be(b, p + 24, 4).to_u64()
+    let leapcnt = hist_be(b, p + 28, 4).to_u64()
+    let timecnt = hist_be(b, p + 32, 4).to_u64()
+    let typecnt = hist_be(b, p + 36, 4).to_u64()
+    let charcnt = hist_be(b, p + 40, 4).to_u64()
+    timecnt * size + timecnt + typecnt * 6 + charcnt + leapcnt * (size + 4) + isstdcnt + isutcnt
+}
+
+/// `[+-]hh[:mm[:ss]]` at `i` into `out` as seconds, advancing `i`; false when malformed.
+priv fn hist_posix_secs(s: str, mut i: u64, mut out: i64) -> bool {
+    let n = s.len()
+    let neg = false
+    if i < n && (s.byte(i) == '+' || s.byte(i) == '-') {
+        neg = s.byte(i) == '-'
+        i += 1
+    }
+    let parts: Vec<i64> = []
+    loop {
+        let ds = i
+        while i < n && hist_is_digit(s.byte(i)) { i += 1 }
+        if i == ds { return false }
+        parts.push(hist_atol(s[ds..i]))
+        if parts.len() < 3 && i < n && s.byte(i) == ':' { i += 1 } else { break }
+    }
+    let v = parts[0] * 3600
+    if parts.len() > 1 { v += parts[1] * 60 }
+    if parts.len() > 2 { v += parts[2] }
+    out = if neg { 0 - v } else { v }
+    true
+}
+
+priv fn hist_posix_name(s: str, mut i: u64) -> bool {
+    let n = s.len()
+    if i < n && s.byte(i) == '<' {
+        while i < n && s.byte(i) != '>' { i += 1 }
+        if i >= n { return false }
+        i += 1
+        return true
+    }
+    let st = i
+    while i < n && hist_is_alpha(s.byte(i)) { i += 1 }
+    i > st
+}
+
+priv fn hist_posix_when(s: str, mut i: u64, mut w: HistWhen) -> bool {
+    let n = s.len()
+    if i >= n { return false }
+    if s.byte(i) == 'M' {
+        i += 1
+        let nums: Vec<i64> = []
+        loop {
+            let ds = i
+            while i < n && hist_is_digit(s.byte(i)) { i += 1 }
+            if i == ds { return false }
+            nums.push(hist_atol(s[ds..i]))
+            if nums.len() < 3 && i < n && s.byte(i) == '.' { i += 1 } else { break }
+        }
+        if nums.len() != 3 { return false }
+        w.kind = 0
+        w.m = nums[0]
+        w.w = nums[1]
+        w.d = nums[2]
+    } else {
+        w.kind = 2
+        if s.byte(i) == 'J' {
+            w.kind = 1
+            i += 1
+        }
+        let ds = i
+        while i < n && hist_is_digit(s.byte(i)) { i += 1 }
+        if i == ds { return false }
+        w.d = hist_atol(s[ds..i])
+    }
+    w.at = 7200
+    if i < n && s.byte(i) == '/' {
+        i += 1
+        let t: i64 = 0
+        if !hist_posix_secs(s, mut i, mut t) { return false }
+        w.at = t
+    }
+    true
+}
+
+/// A POSIX TZ rule such as `GMT0BST,M3.5.0/1,M10.5.0` into `r` (offsets east of UTC).
+priv fn hist_posix_rule(s: str, mut r: HistRule) -> bool {
+    let n = s.len()
+    let i: u64 = 0
+    if !hist_posix_name(s, mut i) { return false }
+    let std_west: i64 = 0
+    if !hist_posix_secs(s, mut i, mut std_west) { return false }
+    r.std_off = 0 - std_west
+    r.dst = false
+    if i >= n { return true }
+    if !hist_posix_name(s, mut i) { return false }
+    r.dst = true
+    r.dst_off = r.std_off + 3600
+    if i < n && s.byte(i) != ',' {
+        let dst_west: i64 = 0
+        if !hist_posix_secs(s, mut i, mut dst_west) { return false }
+        r.dst_off = 0 - dst_west
+    }
+    if i >= n {
+        r.start = HistWhen { m: 3, w: 2, d: 0 }
+        r.end = HistWhen { m: 11, w: 1, d: 0 }
+        return true
+    }
+    if s.byte(i) != ',' { return false }
+    i += 1
+    if !hist_posix_when(s, mut i, mut r.start) { return false }
+    if i >= n || s.byte(i) != ',' { return false }
+    i += 1
+    if !hist_posix_when(s, mut i, mut r.end) { return false }
+    i == n
+}
+
+priv fn hist_is_leap(y: i64) -> bool { (hist_floor_mod(y, 4) == 0 && hist_floor_mod(y, 100) != 0) || hist_floor_mod(y, 400) == 0 }
+
+/// Seconds from 1970 (local wall clock) when rule date `w` falls in year `y`.
+priv fn hist_when_secs(w: HistWhen, y: i64) -> i64 {
+    let jan1 = hist_days_from_civil(y, 1, 1)
+    if w.kind == 1 {
+        let doy = if hist_is_leap(y) && w.d >= 60 { w.d } else { w.d - 1 }
+        return (jan1 + doy) * 86400 + w.at
+    }
+    if w.kind == 2 { return (jan1 + w.d) * 86400 + w.at }
+    let first = hist_days_from_civil(y, w.m, 1)
+    let dim = hist_days_from_civil(y, w.m + 1, 1) - first
+    let wd = hist_floor_mod(first + 4, 7)
+    let day = 1 + hist_floor_mod(w.d - wd, 7) + (w.w - 1) * 7
+    while day > dim { day -= 7 }
+    (first + day - 1) * 86400 + w.at
+}
+
+priv fn hist_rule_offset(r: HistRule, t: i64) -> i64 {
+    if !r.dst { return r.std_off }
+    let y = hist_civil(hist_floor_div(t + r.std_off, 86400)).y
+    let s = hist_when_secs(r.start, y) - r.std_off
+    let e = hist_when_secs(r.end, y) - r.dst_off
+    let in_dst = if s < e { t >= s && t < e } else { !(t >= e && t < s) }
+    if in_dst { r.dst_off } else { r.std_off }
+}
+
+/// Seconds east of UTC at instant `t`.
+priv fn hist_zone_offset(z: HistZone, t: i64) -> i64 {
+    let n = z.times.len()
+    if n == 0 {
+        if z.has_rule { return hist_rule_offset(z.rule, t) }
+        return if z.offs.len() > 0 { z.offs[0] } else { 0 }
+    }
+    if t < z.times[0] { return z.offs[0] }
+    if t >= z.times[n - 1] && z.has_rule { return hist_rule_offset(z.rule, t) }
+    let lo: u64 = 0
+    let hi = n
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2
+        if z.times[mid] <= t { lo = mid } else { hi = mid }
+    }
+    z.offs[z.kinds[lo]]
+}
+
+/// `mktime` for wall-clock seconds `local` (as if UTC) in zone `z`.
+priv fn hist_local_time(z: HistZone, local: i64) -> i64 {
+    let t1 = local - hist_zone_offset(z, local)
+    local - hist_zone_offset(z, t1)
+}
+
+priv fn hist_local_fields(z: HistZone, t: i64) -> HistFields { hist_utc_fields(t + hist_zone_offset(z, t)) }
+
+// ===== Regular expressions (PCRE subset, byte-wise, match-only Pike VM) =====
+
+priv struct HistRxError {
+    msg: str
+}
+
+@derive(Copy)
+priv enum HistInst {
+    Set(u64)
+    Split(u64, u64)
+    Jmp(u64)
+    Assert(u8)
+    Match
+}
+
+priv struct HistRegex {
+    prog: Vec<HistInst> = []
+    sets: Vec<u64> = []
+}
+
+@derive(Copy, Eq)
+priv enum HistKind { Empty, Set, Assert, Cat, Alt, Rep }
+
+priv struct HistNode {
+    kind: HistKind
+    a: u64 = 0
+    b: u64 = 0
+    c: u64 = 0
+    kids: Vec<u64> = []
+}
+
+priv struct HistRx {
+    pat: str
+    at: u64 = 0
+    flags: u64 = 0
+    nodes: Vec<HistNode> = []
+    sets: Vec<u64> = []
+}
+
+priv const HIST_F_I: u64 = 1
+priv const HIST_F_S: u64 = 2
+priv const HIST_F_M: u64 = 4
+
+priv const HIST_A_BOL: u8 = 0
+priv const HIST_A_BOLM: u8 = 1
+priv const HIST_A_EOL: u8 = 2
+priv const HIST_A_EOLM: u8 = 3
+priv const HIST_A_END: u8 = 4
+priv const HIST_A_WORDB: u8 = 5
+priv const HIST_A_NWORDB: u8 = 6
+
+priv const HIST_RX_MAX_PROG: u64 = 100000
+
+priv fn hist_rx_err(msg: str) -> HistRxError { HistRxError { msg: msg.clone() } }
+
+priv fn hist_rx_compile(pat: str) -> HistRegex fails { HistRxError } {
+    let p = HistRx { pat: pat.clone() }
+    let root = hist_rx_alt(mut p)?
+    if p.at < p.pat.len() { fail hist_rx_err("unmatched closing parenthesis") }
+    let prog: Vec<HistInst> = []
+    hist_rx_emit(p, root, mut prog)?
+    prog.push(HistInst.Match)
+    HistRegex { prog, sets: std.mem.replace(mut p.sets, []) }
+}
+
+priv fn hist_rx_node(mut p: HistRx, move n: HistNode) -> u64 {
+    p.nodes.push(n)
+    p.nodes.len() - 1
+}
+
+priv fn hist_rx_set_node(mut p: HistRx, move bits: Vec<u64>) -> u64 {
+    let k = p.sets.len() / 4
+    for w in bits { p.sets.push(w) }
+    hist_rx_node(mut p, HistNode { kind: .Set, a: k })
+}
+
+priv fn hist_rx_peek(p: HistRx) -> u8 { if p.at < p.pat.len() { p.pat.byte(p.at) } else { 0 } }
+
+priv fn hist_rx_more(p: HistRx) -> bool { p.at < p.pat.len() }
+
+priv fn hist_rx_alt(mut p: HistRx) -> u64 fails { HistRxError } {
+    let kids: Vec<u64> = [hist_rx_cat(mut p)?]
+    while hist_rx_more(p) && hist_rx_peek(p) == '|' {
+        p.at += 1
+        kids.push(hist_rx_cat(mut p)?)
+    }
+    if kids.len() == 1 { return kids[0] }
+    hist_rx_node(mut p, HistNode { kind: .Alt, kids })
+}
+
+priv fn hist_rx_cat(mut p: HistRx) -> u64 fails { HistRxError } {
+    let kids: Vec<u64> = []
+    while hist_rx_more(p) {
+        let c = hist_rx_peek(p)
+        if c == '|' || c == ')' { break }
+        let atom = hist_rx_atom(mut p)?
+        if atom == HIST_NONE {
+            if hist_rx_more(p) && (hist_rx_peek(p) == '*' || hist_rx_peek(p) == '+' || hist_rx_peek(p) == '?') { fail hist_rx_err("quantifier does not follow a repeatable item") }
+            continue
+        }
+        kids.push(hist_rx_quant(mut p, atom)?)
+    }
+    if kids.len() == 1 { return kids[0] }
+    if kids.is_empty() { return hist_rx_node(mut p, HistNode { kind: .Empty }) }
+    hist_rx_node(mut p, HistNode { kind: .Cat, kids })
+}
+
+/// `{n}`, `{n,}` or `{n,m}` at `p.at`: (min, max, index after `}`), or `HIST_NONE` min when `{` is a literal.
+priv fn hist_rx_braces(p: HistRx, mut min: u64, mut max: u64) -> u64 {
+    let s = p.pat
+    let n = s.len()
+    let i = p.at + 1
+    let ds = i
+    while i < n && hist_is_digit(s.byte(i)) { i += 1 }
+    if i == ds { return HIST_NONE }
+    min = hist_atol(s[ds..i]).to_u64()
+    max = min
+    if i < n && s.byte(i) == ',' {
+        i += 1
+        let ms = i
+        while i < n && hist_is_digit(s.byte(i)) { i += 1 }
+        max = if i == ms { HIST_NONE } else { hist_atol(s[ms..i]).to_u64() }
+    }
+    if i >= n || s.byte(i) != '}' { return HIST_NONE }
+    i + 1
+}
+
+priv fn hist_rx_quant(mut p: HistRx, atom0: u64) -> u64 fails { HistRxError } {
+    let atom = atom0
+    if !hist_rx_more(p) { return atom }
+    let c = hist_rx_peek(p)
+    let min: u64 = 0
+    let max: u64 = HIST_NONE
+    if c == '*' {
+        p.at += 1
+    } else if c == '+' {
+        min = 1
+        p.at += 1
+    } else if c == '?' {
+        max = 1
+        p.at += 1
+    } else if c == '{' {
+        let end = hist_rx_braces(p, mut min, mut max)
+        if end == HIST_NONE { return atom }
+        if max != HIST_NONE && max < min { fail hist_rx_err("numbers out of order in {} quantifier") }
+        if min > 1000 || (max != HIST_NONE && max > 1000) { fail hist_rx_err("repetition count is too large") }
+        p.at = end
+    } else {
+        return atom
+    }
+    if hist_rx_more(p) && (hist_rx_peek(p) == '?' || hist_rx_peek(p) == '+') { p.at += 1 }
+    let next = hist_rx_peek(p)
+    if hist_rx_more(p) && (next == '*' || next == '+' || next == '?') { fail hist_rx_err("quantifier does not follow a repeatable item") }
+    hist_rx_quant(mut p, hist_rx_node(mut p, HistNode { kind: .Rep, a: atom, b: min, c: max }))?
+}
+
+priv fn hist_rx_atom(mut p: HistRx) -> u64 fails { HistRxError } {
+    let c = hist_rx_peek(p)
+    if c == '(' { return hist_rx_group(mut p)? }
+    if c == '[' {
+        p.at += 1
+        let bits = hist_rx_class(mut p)?
+        return hist_rx_set_node(mut p, move bits)
+    }
+    if c == '*' || c == '+' || c == '?' { fail hist_rx_err("quantifier does not follow a repeatable item") }
+    p.at += 1
+    if c == '.' {
+        let bits = hist_bits_new()
+        hist_bits_range(mut bits, 0, 255)
+        if (p.flags & HIST_F_S) == 0 { hist_bits_del(mut bits, 10) }
+        return hist_rx_set_node(mut p, move bits)
+    }
+    if c == '^' {
+        let a = if (p.flags & HIST_F_M) != 0 { HIST_A_BOLM } else { HIST_A_BOL }
+        return hist_rx_node(mut p, HistNode { kind: .Assert, a: a.to_u64() })
+    }
+    if c == '$' {
+        let a = if (p.flags & HIST_F_M) != 0 { HIST_A_EOLM } else { HIST_A_EOL }
+        return hist_rx_node(mut p, HistNode { kind: .Assert, a: a.to_u64() })
+    }
+    if c == '\\' { return hist_rx_escape(mut p)? }
+    hist_rx_literal(mut p, c.to_u64())
+}
+
+priv fn hist_rx_literal(mut p: HistRx, c: u64) -> u64 {
+    let bits = hist_bits_new()
+    hist_bits_add(mut bits, c)
+    if (p.flags & HIST_F_I) != 0 { hist_bits_fold(mut bits) }
+    hist_rx_set_node(mut p, move bits)
+}
+
+priv fn hist_rx_flag(c: u8) -> u64 {
+    if c == 'i' { HIST_F_I } else if c == 's' { HIST_F_S } else if c == 'm' { HIST_F_M } else { 0 }
+}
+
+priv fn hist_rx_group(mut p: HistRx) -> u64 fails { HistRxError } {
+    p.at += 1
+    let saved = p.flags
+    if hist_rx_peek(p) == '?' {
+        p.at += 1
+        let c = hist_rx_peek(p)
+        if c == ':' || c == '>' || c == '|' {
+            p.at += 1
+        } else if c == '#' {
+            let end = p.pat.find_from(")", p.at) ?? HIST_NONE
+            if end == HIST_NONE { fail hist_rx_err("missing ) after (?# comment") }
+            p.at = end + 1
+            return HIST_NONE
+        } else if c == '=' || c == '!' {
+            fail hist_rx_err("lookahead assertions are not supported")
+        } else if c == '<' && p.at + 1 < p.pat.len() && (p.pat.byte(p.at + 1) == '=' || p.pat.byte(p.at + 1) == '!') {
+            fail hist_rx_err("lookbehind assertions are not supported")
+        } else if c == '<' || c == '\'' || (c == 'P' && p.at + 1 < p.pat.len() && p.pat.byte(p.at + 1) == '<') {
+            let close: str = if c == '\'' { "'" } else { ">" }
+            let end = p.pat.find_from(close, p.at + 1) ?? HIST_NONE
+            if end == HIST_NONE { fail hist_rx_err("unterminated group name") }
+            p.at = end + 1
+        } else {
+            let on = true
+            let flags = p.flags
+            loop {
+                if !hist_rx_more(p) { fail hist_rx_err("missing closing parenthesis") }
+                let ch = hist_rx_peek(p)
+                p.at += 1
+                if ch == '-' {
+                    on = false
+                    continue
+                }
+                if ch == ')' {
+                    p.flags = flags
+                    return HIST_NONE
+                }
+                if ch == ':' { break }
+                let bit = hist_rx_flag(ch)
+                if bit == 0 { fail hist_rx_err("unsupported group or option (?${std.text.from_utf8_lossy([ch])}") }
+                flags = if on { flags | bit } else { flags & ~bit }
+            }
+            p.flags = flags
+        }
+    }
+    let inner = hist_rx_alt(mut p)?
+    if hist_rx_peek(p) != ')' || !hist_rx_more(p) { fail hist_rx_err("missing closing parenthesis") }
+    p.at += 1
+    p.flags = saved
+    inner
+}
+
+priv fn hist_rx_escape(mut p: HistRx) -> u64 fails { HistRxError } {
+    if !hist_rx_more(p) { fail hist_rx_err("\\ at end of pattern") }
+    let c = hist_rx_peek(p)
+    if c == 'b' || c == 'B' || c == 'A' || c == 'z' || c == 'Z' || c == 'G' {
+        p.at += 1
+        let a = if c == 'b' { HIST_A_WORDB } else if c == 'B' { HIST_A_NWORDB } else if c == 'z' { HIST_A_END } else if c == 'Z' { HIST_A_EOL } else { HIST_A_BOL }
+        return hist_rx_node(mut p, HistNode { kind: .Assert, a: a.to_u64() })
+    }
+    if c == 'Q' {
+        p.at += 1
+        let end = p.pat.find_from("\\E", p.at) ?? p.pat.len()
+        let kids: Vec<u64> = []
+        for k in p.at..end { kids.push(hist_rx_literal(mut p, p.pat.byte(k).to_u64())) }
+        p.at = if end + 2 <= p.pat.len() { end + 2 } else { end }
+        if kids.is_empty() { return HIST_NONE }
+        return hist_rx_node(mut p, HistNode { kind: .Cat, kids })
+    }
+    if c == 'E' {
+        p.at += 1
+        return HIST_NONE
+    }
+    let bits = hist_bits_new()
+    let one = hist_rx_escape_into(mut p, mut bits, false)?
+    if one != HIST_NONE { return hist_rx_literal(mut p, one) }
+    if (p.flags & HIST_F_I) != 0 { hist_bits_fold(mut bits) }
+    hist_rx_set_node(mut p, move bits)
+}
+
+/// The escape after `\` at `p.at`: a byte value, or `HIST_NONE` after adding a class to `bits`.
+priv fn hist_rx_escape_into(mut p: HistRx, mut bits: Vec<u64>, in_class: bool) -> u64 fails { HistRxError } {
+    if !hist_rx_more(p) { fail hist_rx_err("\\ at end of pattern") }
+    let c = hist_rx_peek(p)
+    p.at += 1
+    if hist_bits_escape_class(mut bits, c) { return HIST_NONE }
+    if c == 'n' { return 10 }
+    if c == 't' { return 9 }
+    if c == 'r' { return 13 }
+    if c == 'f' { return 12 }
+    if c == 'e' { return 27 }
+    if c == 'a' { return 7 }
+    if c == 'b' && in_class { return 8 }
+    if c == '0' {
+        let v: u64 = 0
+        let k: u64 = 0
+        while k < 2 && hist_rx_more(p) && hist_rx_peek(p) >= '0' && hist_rx_peek(p) <= '7' {
+            v = v * 8 + (hist_rx_peek(p) - '0').to_u64()
+            p.at += 1
+            k += 1
+        }
+        return v
+    }
+    if c == 'x' {
+        let v: u64 = 0
+        if hist_rx_peek(p) == '{' {
+            let end = p.pat.find_from("}", p.at) ?? HIST_NONE
+            if end == HIST_NONE { fail hist_rx_err("missing } in \\x{}") }
+            for k in p.at + 1..end {
+                if !hist_is_hex(p.pat.byte(k)) { fail hist_rx_err("invalid hex digit in \\x{}") }
+                v = v * 16 + hist_hex_val(p.pat.byte(k))
+            }
+            p.at = end + 1
+        } else {
+            let k: u64 = 0
+            while k < 2 && hist_rx_more(p) && hist_is_hex(hist_rx_peek(p)) {
+                v = v * 16 + hist_hex_val(hist_rx_peek(p))
+                p.at += 1
+                k += 1
+            }
+        }
+        if v > 255 { fail hist_rx_err("character code point value in \\x{} is too large") }
+        return v
+    }
+    if c == 'c' {
+        if !hist_rx_more(p) { fail hist_rx_err("\\c at end of pattern") }
+        let x = hist_rx_peek(p)
+        p.at += 1
+        let up = if x >= 'a' && x <= 'z' { x - 32 } else { x }
+        return (up ^ 64).to_u64()
+    }
+    if hist_is_digit(c) { fail hist_rx_err("backreferences are not supported") }
+    if hist_is_alpha(c) { fail hist_rx_err("unsupported escape \\${std.text.from_utf8_lossy([c])}") }
+    c.to_u64()
+}
+
+/// `[...]` after the `[`: the byte set it denotes.
+priv fn hist_rx_class(mut p: HistRx) -> Vec<u64> fails { HistRxError } {
+    let bits = hist_bits_new()
+    let neg = false
+    if hist_rx_peek(p) == '^' && hist_rx_more(p) {
+        neg = true
+        p.at += 1
+    }
+    let first = true
+    loop {
+        if !hist_rx_more(p) { fail hist_rx_err("missing terminating ] for character class") }
+        let c = hist_rx_peek(p)
+        if c == ']' && !first {
+            p.at += 1
+            break
+        }
+        first = false
+        if c == '[' && p.at + 1 < p.pat.len() && p.pat.byte(p.at + 1) == ':' {
+            let end = p.pat.find_from(":]", p.at + 2) ?? HIST_NONE
+            if end != HIST_NONE {
+                let name: str = p.pat[p.at + 2..end]
+                let negate = name.starts_with("^")
+                let bare: str = if negate { name[1..].clone() } else { name.clone() }
+                if !hist_bits_posix(mut bits, bare, negate) { fail hist_rx_err("unknown POSIX class name") }
+                p.at = end + 2
+                continue
+            }
+        }
+        let lo = hist_rx_class_item(mut p, mut bits)?
+        if lo == HIST_NONE { continue }
+        if hist_rx_peek(p) == '-' && p.at + 1 < p.pat.len() && p.pat.byte(p.at + 1) != ']' {
+            p.at += 1
+            let scratch = hist_bits_new()
+            let hi = hist_rx_class_item(mut p, mut scratch)?
+            if hi == HIST_NONE { fail hist_rx_err("invalid range in character class") }
+            if hi < lo { fail hist_rx_err("range out of order in character class") }
+            hist_bits_range(mut bits, lo, hi)
+        } else {
+            hist_bits_add(mut bits, lo)
+        }
+    }
+    if (p.flags & HIST_F_I) != 0 { hist_bits_fold(mut bits) }
+    if neg { hist_bits_not(mut bits) }
+    bits
+}
+
+priv fn hist_rx_class_item(mut p: HistRx, mut bits: Vec<u64>) -> u64 fails { HistRxError } {
+    let c = hist_rx_peek(p)
+    if c == '\\' {
+        p.at += 1
+        return hist_rx_escape_into(mut p, mut bits, true)?
+    }
+    p.at += 1
+    c.to_u64()
+}
+
+priv fn hist_rx_emit(p: HistRx, n: u64, mut prog: Vec<HistInst>) fails { HistRxError } {
+    if prog.len() > HIST_RX_MAX_PROG { fail hist_rx_err("regular expression is too large") }
+    let kind = p.nodes[n].kind
+    if kind == .Set {
+        prog.push(HistInst.Set(p.nodes[n].a))
+    } else if kind == .Assert {
+        prog.push(HistInst.Assert(p.nodes[n].a.to_u8()))
+    } else if kind == .Cat {
+        for k in p.nodes[n].kids { hist_rx_emit(p, k, mut prog)? }
+    } else if kind == .Alt {
+        let kids = p.nodes[n].kids.clone()
+        let jumps: Vec<u64> = []
+        for i in 0..kids.len() - 1 {
+            let split = prog.len()
+            prog.push(HistInst.Jmp(0))
+            hist_rx_emit(p, kids[i], mut prog)?
+            jumps.push(prog.len())
+            prog.push(HistInst.Jmp(0))
+            prog[split] = HistInst.Split(split + 1, prog.len())
+        }
+        hist_rx_emit(p, kids[kids.len() - 1], mut prog)?
+        for j in jumps { prog[j] = HistInst.Jmp(prog.len()) }
+    } else if kind == .Rep {
+        let child = p.nodes[n].a
+        let min = p.nodes[n].b
+        let max = p.nodes[n].c
+        for _ in 0..min { hist_rx_emit(p, child, mut prog)? }
+        if max == HIST_NONE {
+            let top = prog.len()
+            prog.push(HistInst.Jmp(0))
+            hist_rx_emit(p, child, mut prog)?
+            prog.push(HistInst.Jmp(top))
+            prog[top] = HistInst.Split(top + 1, prog.len())
+        } else {
+            for _ in min..max {
+                let split = prog.len()
+                prog.push(HistInst.Jmp(0))
+                hist_rx_emit(p, child, mut prog)?
+                prog[split] = HistInst.Split(split + 1, prog.len())
+            }
+        }
+    }
+}
+
+priv fn hist_bits_new() -> Vec<u64> { [0, 0, 0, 0] }
+
+priv fn hist_bits_add(mut b: Vec<u64>, c: u64) { b[c / 64] = b[c / 64] | (1u64 << (c % 64)) }
+
+priv fn hist_bits_del(mut b: Vec<u64>, c: u64) { b[c / 64] = b[c / 64] & ~(1u64 << (c % 64)) }
+
+priv fn hist_bits_has(b: Vec<u64>, c: u64) -> bool { ((b[c / 64] >> (c % 64)) & 1) == 1 }
+
+priv fn hist_bits_range(mut b: Vec<u64>, lo: u64, hi: u64) {
+    for c in lo..hi + 1 { hist_bits_add(mut b, c) }
+}
+
+priv fn hist_bits_not(mut b: Vec<u64>) {
+    for w in mut b { w = ~w }
+}
+
+priv fn hist_bits_fold(mut b: Vec<u64>) {
+    for c in 65..91 {
+        let lower: u64 = c + 32
+        if hist_bits_has(b, c) || hist_bits_has(b, lower) {
+            hist_bits_add(mut b, c)
+            hist_bits_add(mut b, lower)
+        }
+    }
+}
+
+/// Bytes of the class named by escape letter `c` (`d w s h v`; uppercase negates).
+priv fn hist_class_bits(c: u8) -> Vec<u64> {
+    let b = hist_bits_new()
+    let lower = if c >= 'A' && c <= 'Z' { c + 32 } else { c }
+    if lower == 'd' {
+        hist_bits_range(mut b, 48, 57)
+    } else if lower == 'w' {
+        hist_bits_range(mut b, 48, 57)
+        hist_bits_range(mut b, 65, 90)
+        hist_bits_range(mut b, 97, 122)
+        hist_bits_add(mut b, 95)
+    } else if lower == 's' {
+        hist_bits_range(mut b, 9, 13)
+        hist_bits_add(mut b, 32)
+    } else if lower == 'h' {
+        hist_bits_add(mut b, 9)
+        hist_bits_add(mut b, 32)
+        hist_bits_add(mut b, 160)
+    } else if lower == 'v' {
+        hist_bits_range(mut b, 10, 13)
+        hist_bits_add(mut b, 133)
+    }
+    if c >= 'A' && c <= 'Z' { hist_bits_not(mut b) }
+    b
+}
+
+priv fn hist_bits_union(mut b: Vec<u64>, other: Vec<u64>) {
+    for k in 0..4 { b[k] = b[k] | other[k] }
+}
+
+priv fn hist_bits_escape_class(mut b: Vec<u64>, c: u8) -> bool {
+    let lower = if c >= 'A' && c <= 'Z' { c + 32 } else { c }
+    if !(lower == 'd' || lower == 'w' || lower == 's' || lower == 'h' || lower == 'v') { return false }
+    hist_bits_union(mut b, hist_class_bits(c))
+    true
+}
+
+priv fn hist_bits_posix(mut b: Vec<u64>, name: str, negate: bool) -> bool {
+    let s = hist_bits_new()
+    if name == "alpha" {
+        hist_bits_range(mut s, 65, 90)
+        hist_bits_range(mut s, 97, 122)
+    } else if name == "digit" {
+        hist_bits_range(mut s, 48, 57)
+    } else if name == "alnum" {
+        hist_bits_range(mut s, 48, 57)
+        hist_bits_range(mut s, 65, 90)
+        hist_bits_range(mut s, 97, 122)
+    } else if name == "word" {
+        hist_bits_union(mut s, hist_class_bits('w'))
+    } else if name == "space" {
+        hist_bits_range(mut s, 9, 13)
+        hist_bits_add(mut s, 32)
+    } else if name == "blank" {
+        hist_bits_add(mut s, 9)
+        hist_bits_add(mut s, 32)
+    } else if name == "upper" {
+        hist_bits_range(mut s, 65, 90)
+    } else if name == "lower" {
+        hist_bits_range(mut s, 97, 122)
+    } else if name == "punct" {
+        hist_bits_range(mut s, 33, 47)
+        hist_bits_range(mut s, 58, 64)
+        hist_bits_range(mut s, 91, 96)
+        hist_bits_range(mut s, 123, 126)
+    } else if name == "xdigit" {
+        hist_bits_range(mut s, 48, 57)
+        hist_bits_range(mut s, 65, 70)
+        hist_bits_range(mut s, 97, 102)
+    } else if name == "cntrl" {
+        hist_bits_range(mut s, 0, 31)
+        hist_bits_add(mut s, 127)
+    } else if name == "print" {
+        hist_bits_range(mut s, 32, 126)
+    } else if name == "graph" {
+        hist_bits_range(mut s, 33, 126)
+    } else if name == "ascii" {
+        hist_bits_range(mut s, 0, 127)
+    } else {
+        return false
+    }
+    if negate { hist_bits_not(mut s) }
+    hist_bits_union(mut b, s)
+    true
+}
+
+priv fn hist_rx_word_at(text: str, i: u64) -> bool { i < text.len() && hist_is_word(text.byte(i)) }
+
+priv fn hist_rx_assert(a: u8, text: str, pos: u64) -> bool {
+    let n = text.len()
+    if a == HIST_A_BOL { return pos == 0 }
+    if a == HIST_A_BOLM { return pos == 0 || text.byte(pos - 1) == '\n' }
+    if a == HIST_A_EOL { return pos == n || (pos + 1 == n && text.byte(pos) == '\n') }
+    if a == HIST_A_EOLM { return pos == n || text.byte(pos) == '\n' }
+    if a == HIST_A_END { return pos == n }
+    let before = pos > 0 && hist_rx_word_at(text, pos - 1)
+    let boundary = before != hist_rx_word_at(text, pos)
+    if a == HIST_A_WORDB { boundary } else { !boundary }
+}
+
+/// Follows jumps, splits and assertions from `pc0` at `pos`, queueing byte-consuming states.
+/// True once `Match` is reachable.
+priv fn hist_rx_add(r: HistRegex, text: str, pc0: u64, pos: u64, stamp: u64, mut list: Vec<u64>, mut mark: Vec<u64>, mut stack: Vec<u64>) -> bool {
+    stack.clear()
+    stack.push(pc0)
+    while stack.len() > 0 {
+        let pc = stack.pop() ?? 0
+        if mark[pc] == stamp { continue }
+        mark[pc] = stamp
+        match r.prog[pc] {
+            HistInst.Set(_) => list.push(pc),
+            HistInst.Jmp(x) => stack.push(x),
+            HistInst.Split(x, y) => {
+                stack.push(y)
+                stack.push(x)
+            },
+            HistInst.Assert(a) => if hist_rx_assert(a, text, pos) { stack.push(pc + 1) },
+            HistInst.Match => return true,
+        }
+    }
+    false
+}
+
+/// Whether `r` matches anywhere in `text`. Like Gource's `Regex::match`, empty text never matches.
+priv fn hist_rx_match(r: HistRegex, text: str) -> bool {
+    let n = text.len()
+    if n == 0 { return false }
+    let mark: Vec<u64> = []
+    for _ in 0..r.prog.len() { mark.push(0) }
+    let cur: Vec<u64> = []
+    let nxt: Vec<u64> = []
+    let stack: Vec<u64> = []
+    let stamp: u64 = 1
+    if hist_rx_add(r, text, 0, 0, stamp, mut cur, mut mark, mut stack) { return true }
+    for pos in 0..n {
+        let ch = text.byte(pos).to_u64()
+        stamp += 1
+        nxt.clear()
+        for pc in cur {
+            if r.prog[pc] is HistInst.Set(k) && ((r.sets[k * 4 + ch / 64] >> (ch % 64)) & 1) == 1 {
+                if hist_rx_add(r, text, pc + 1, pos + 1, stamp, mut nxt, mut mark, mut stack) { return true }
+            }
+        }
+        if hist_rx_add(r, text, 0, pos + 1, stamp, mut nxt, mut mark, mut stack) { return true }
+        std.mem.swap(mut cur, mut nxt)
+    }
+    false
+}

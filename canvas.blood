@@ -1,0 +1,20 @@
+namespace bloodline
+
+pub extern service Canvas {
+    fn open(width: i32, height: i32, flags: i32, screen: i32, position: [u8], title: [u8], font: [u8], output: [u8], fps: i32) -> i32 = "bl_open"
+    fn poll(mut data: [i32]) -> i32 = "bl_poll"
+    fn now() -> f64 = "bl_now"
+    fn cursor(visible: i32) = "bl_cursor"
+    fn fullscreen() = "bl_fullscreen"
+    fn begin(colour: u32, alpha: f64) = "bl_begin"
+    fn line(x: f64, y: f64, x2: f64, y2: f64, width: f64, colour: u32, alpha: f64) = "bl_line"
+    fn dot(x: f64, y: f64, radius: f64, colour: u32, alpha: f64) = "bl_dot"
+    fn glow(x: f64, y: f64, radius: f64, colour: u32, alpha: f64) = "bl_glow"
+    fn rect(x: f64, y: f64, w: f64, h: f64, colour: u32, alpha: f64) = "bl_rect"
+    fn text(x: f64, y: f64, size: f64, colour: u32, alpha: f64, align: i32, text: [u8]) = "bl_text"
+    fn date(x: f64, y: f64, size: f64, colour: u32, timestamp: i64, format: [u8]) = "bl_date"
+    fn image(path: [u8], x: f64, y: f64, w: f64, h: f64, tint: u32, alpha: f64) -> i32 = "bl_image"
+    fn shot() -> i32 = "bl_shot"
+    fn present() -> i32 = "bl_present"
+    fn close() -> i32 = "bl_close"
+}

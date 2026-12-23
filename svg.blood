@@ -143,13 +143,15 @@ pub fn animated_svg(h: History, s: Settings) -> str needs { Math } {
     }
     if !svg_hidden(s, "users") {
         svg_beams(mut out, plan, tail)
-        svg_users(mut out, plan, s, tail)
     }
     if !svg_hidden(s, "dirnames") {
         svg_dir_labels(mut out, plan, s, tail)
     }
     if !svg_hidden(s, "filenames") {
         svg_file_labels(mut out, plan, s, dur, tail)
+    }
+    if !svg_hidden(s, "users") {
+        svg_users(mut out, plan, s, tail)
     }
     out.push("</g></g></g>\n")
     if !svg_hidden(s, "date") {
@@ -836,7 +838,8 @@ priv fn svg_users(mut out: str, plan: SvgPlan, s: Settings, tail: str) {
 }
 
 priv fn svg_dir_labels(mut out: str, plan: SvgPlan, s: Settings, tail: str) {
-    let picks = svg_top(plan.dirs.len(), SVG_MAX_DIR_LABELS) { i => if plan.dirs[i].depth >= 1 && plan.dirs[i].depth <= 2 { (plan.dirs[i].weight * 16.0).to_u64() / plan.dirs[i].depth } else { 0 } }
+    let depth = if s.dir_name_depth == 0 { 2 } else { s.dir_name_depth }
+    let picks = svg_top(plan.dirs.len(), SVG_MAX_DIR_LABELS) { i => if plan.dirs[i].depth >= 1 && plan.dirs[i].depth <= depth { (plan.dirs[i].weight * 16.0).to_u64() / plan.dirs[i].depth } else { 0 } }
     let size = s.dir_font_size * s.font_scale / plan.scale
     out.push("<g font-size=\"")
     svg_num(mut out, size, 2)
@@ -849,7 +852,7 @@ priv fn svg_dir_labels(mut out: str, plan: SvgPlan, s: Settings, tail: str) {
     out.push("\" paint-order=\"stroke\">\n")
     for i in picks {
         let d = plan.dirs[i]
-        if d.depth == 0 || d.depth > 2 {
+        if d.depth == 0 || d.depth > depth {
             continue
         }
         out.push("<text x=\"")

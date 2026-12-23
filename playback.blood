@@ -1,0 +1,151 @@
+namespace bloodline
+
+pub struct Replay {
+    pub world: World = World {}
+    pub first: u64
+    pub limit: u64
+    pub next: u64
+    pub clock: f64
+    pub elapsed: f64 = 0.0
+    pub idle: f64 = 0.0
+    pub speed: f64 = 1.0
+    pub paused: bool = false
+    pub caption: u64 = 0
+    pub caption_age: f64 = 0.0
+}
+
+pub fn start(h: History, s: Settings) -> Replay needs { Math } fails { Problem } {
+    let count = h.changes.len()
+    if count == 0 { fail Problem { message: "no matching file changes" } }
+    let first = (s.start_position * count.to_f64()).to_u64()
+    let limit = count - Math.floor((1.0 - s.stop_position) * count.to_f64() + 0.0000001).to_u64()
+    if first >= limit { fail Problem { message: "empty playback range" } }
+    let t = h.changes[first].time.to_f64()
+    let r = Replay { first, limit, next: first, clock: t }
+    while r.caption < h.captions.len() && h.captions[r.caption].time.to_f64() < t {
+        r.caption += 1
+    }
+    r.caption_age = s.caption_duration
+    r
+}
+
+pub fn progress(r: Replay) -> f64 {
+    (r.next - r.first).to_f64() / (r.limit - r.first).to_f64()
+}
+
+pub fn step(mut r: Replay, h: History, s: Settings, dt: f64) needs { Math } {
+    if r.paused { return }
+    let scaled = dt * s.time_scale
+    if r.next < r.limit {
+        let end = r.limit
+        let fitted = s.duration > 0.0 && dt > 0.0
+        if fitted {
+            // Spread bulk imports across the clip and reserve the tail for the final actions.
+            let fraction = std.num.min(1.0, (r.elapsed + dt) / (s.duration * 0.85))
+            end = r.first + std.num.max(1u64, ((r.limit - r.first).to_f64() * fraction).to_u64())
+        } else if r.next > r.first && dt > 0.0 {
+            let rate = if s.realtime { 1.0 } else { 86400.0 / s.seconds_per_day }
+            r.clock += scaled * rate * r.speed
+            if s.auto_skip_seconds >= 0.0 && r.idle >= s.auto_skip_seconds {
+                r.clock = std.num.max(r.clock, h.changes[r.next].time.to_f64())
+            }
+        }
+        while r.next < end && (fitted || h.changes[r.next].time.to_f64() <= r.clock) {
+            if fitted { r.clock = h.changes[r.next].time.to_f64() }
+            apply_change(mut r.world, h.changes[r.next], s)
+            r.next += 1
+            r.idle = 0.0
+        }
+    }
+    while r.caption < h.captions.len() && h.captions[r.caption].time.to_f64() <= r.clock {
+        r.caption += 1
+        r.caption_age = 0.0
+    }
+    advance(mut r.world, scaled, r.next == r.limit, s)
+    r.caption_age += scaled
+    r.idle += scaled
+    r.elapsed += dt
+}
+
+pub fn seek(mut r: Replay, h: History, s: Settings, fraction: f64) needs { Math } {
+    let f = std.num.clamp(fraction, 0.0, 1.0)
+    let target = r.first + std.num.min(r.limit - r.first - 1, ((r.limit - r.first).to_f64() * f).to_u64())
+    r.world = World {}
+    r.next = r.first
+    r.idle = 0.0
+    r.clock = h.changes[target].time.to_f64()
+    if s.duration > 0.0 { r.elapsed = s.duration * f * 0.85 }
+    r.caption = 0
+    r.caption_age = s.caption_duration
+    while r.caption < h.captions.len() && h.captions[r.caption].time.to_f64() <= r.clock {
+        r.caption += 1
+        r.caption_age = 0.0
+    }
+    while r.next <= target {
+        apply_change(mut r.world, h.changes[r.next], s)
+        r.next += 1
+    }
+    // Seeking reconstructs a snapshot. Don't leave a large initial import queued.
+    let snapshot = s.clone()
+    snapshot.max_file_lag = 0.0
+    for _ in 0..48 { advance(mut r.world, 1.0 / 30.0, false, snapshot) }
+}
+
+pub fn finished(r: Replay, s: Settings) -> bool {
+    if s.duration > 0.0 { return r.elapsed + 0.0000001 >= s.duration }
+    if r.next < r.limit { return false }
+    let tail = if s.looping { s.loop_delay_seconds } else { 3.0 }
+    r.idle + 0.0000001 >= std.num.max(tail, s.file_idle_time_at_end)
+}
+
+test "pause, skip a gap, and seek back through history" {
+    provide { Math } {
+        let h = History { changes: [
+            Change { time: 100, user: "Ada", action: .Add, path: "a" },
+            Change { time: 86500, user: "Ada", action: .Delete, path: "a" }
+        ] }
+        let s = Settings { auto_skip_seconds: 0.1 }
+        let r = start(h, s) ?? Replay { first: 0, limit: 0, next: 0, clock: 0.0 }
+        step(mut r, h, s, 0.1)
+        assert progress(r) == 0.5
+        r.paused = true
+        step(mut r, h, s, 1.0)
+        assert progress(r) == 0.5
+        r.paused = false
+        step(mut r, h, s, 0.1)
+        assert progress(r) == 1.0
+        seek(mut r, h, s, 0.0)
+        assert progress(r) == 0.5 && r.clock == 100.0
+    }
+}
+
+test "a short export includes the last change even with out of order timestamps" {
+    provide { Math } {
+        let h = History { changes: [
+            Change { time: 100, user: "Ada", action: .Add, path: "a" },
+            Change { time: 300, user: "Ada", action: .Modify, path: "a" },
+            Change { time: 200, user: "Ada", action: .Delete, path: "a" }
+        ] }
+        let s = Settings { duration: 0.04 }
+        let r = start(h, s)?
+        step(mut r, h, s, 0.04)
+        assert finished(r, s) && progress(r) == 1.0
+    }
+}
+
+test "an import with one timestamp grows throughout a fitted clip" {
+    provide { Math } {
+        let h = History { changes: [] }
+        for name in ["a", "b", "c"] {
+            h.changes.push(Change { time: 100, user: "Ada", action: .Add, path: name.clone() })
+        }
+        let s = Settings { duration: 1.0 }
+        let r = start(h, s)?
+        step(mut r, h, s, 0.4)
+        assert r.next == 1
+        step(mut r, h, s, 0.5)
+        assert r.next == 3
+        seek(mut r, h, s, 0.5)
+        assert r.next == 2 && r.world.files[1].alpha > 0.9
+    }
+}

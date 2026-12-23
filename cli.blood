@@ -1,7 +1,7 @@
 namespace bloodline
 
 @derive(Copy, Eq)
-priv enum Kind {
+priv enum OptionKind {
     Flag
     Value
     List
@@ -19,7 +19,7 @@ priv struct Opt {
     name: str
     short: str = ""
     alias: str = ""
-    kind: Kind = .Value
+    kind: OptionKind = .Value
     section: Section = .Gource
     arg: str = ""
     help: str = ""
@@ -27,7 +27,7 @@ priv struct Opt {
 }
 
 /// One option as given, with where it came from for error messages.
-priv struct Entry {
+priv struct OptionEntry {
     opt: u64
     value: str
     origin: str = ""
@@ -161,7 +161,7 @@ priv const OPTIONS: [Opt; 109] = [
 /// writes FILE here; the caller then exits.
 pub fn options(args: Vec<str>) -> Settings needs { std.sys.Fs } fails { Problem } {
     let s = Settings {}
-    let given: Vec<Entry> = []
+    let given: Vec<OptionEntry> = []
     let files: Vec<str> = []
     let load = ""
     let save = ""
@@ -175,7 +175,7 @@ pub fn options(args: Vec<str>) -> Settings needs { std.sys.Fs } fails { Problem 
         }
         let name = undash(arg)
         if is_viewport(name) {
-            given.push(Entry { opt: find("viewport") ?? 0, value: name })
+            given.push(OptionEntry { opt: find("viewport") ?? 0, value: name })
             continue
         }
         let .Some(at) = find(name) else { fail Problem { message: "unknown option '$arg'" } }
@@ -199,18 +199,24 @@ pub fn options(args: Vec<str>) -> Settings needs { std.sys.Fs } fails { Problem 
         } else if key == "save-config" {
             save = value
         } else {
-            given.push(Entry { opt: at, value })
+            given.push(OptionEntry { opt: at, value })
         }
     }
-    if load.is_empty() {
+    let explicit_format = false
+    for e in given {
+        if OPTIONS[e.opt].name == "log-format" { explicit_format = true }
+    }
+    if load.is_empty() && !explicit_format {
         for k in 0..files.len() {
-            if is_config_name(files[k]) && (try config_lines(files[k])).is_ok() {
+            if is_config_name(files[k]) {
+                let text = std.sys.Fs.read_text(files[k]) ?? ""
+                if text.contains("|") && !text.trim().starts_with("[") { continue }
                 load = files.remove(k) ?? ""
                 break
             }
         }
     }
-    let entries: Vec<Entry> = []
+    let entries: Vec<OptionEntry> = []
     if !load.is_empty() {
         entries = config_entries(load)?
     }
@@ -218,7 +224,7 @@ pub fn options(args: Vec<str>) -> Settings needs { std.sys.Fs } fails { Problem 
         merge(mut entries, move e)
     }
     if files.len() > 0 {
-        merge(mut entries, Entry { opt: find("path") ?? 0, value: files[files.len() - 1].clone() })
+        merge(mut entries, OptionEntry { opt: find("path") ?? 0, value: files[files.len() - 1].clone() })
     }
     for e in entries {
         let name = OPTIONS[e.opt].name
@@ -264,9 +270,9 @@ pub fn usage() -> str {
         out.push(flags)
         if flags.len() + 2 > column {
             out.push("\n")
-            pad(mut out, column)
+            pad_help(mut out, column)
         } else {
-            pad(mut out, column - flags.len())
+            pad_help(mut out, column - flags.len())
         }
         out.push("${o.help}\n")
     }
@@ -280,7 +286,7 @@ pub fn usage() -> str {
     out
 }
 
-priv fn pad(mut out: str, n: u64) {
+priv fn pad_help(mut out: str, n: u64) {
     for _ in 0..n {
         out.push(" ")
     }
@@ -305,7 +311,7 @@ priv fn undash(arg: str) -> str {
 }
 
 /// A later single-valued option replaces an earlier one in place; list options add up.
-priv fn merge(mut entries: Vec<Entry>, move e: Entry) {
+priv fn merge(mut entries: Vec<OptionEntry>, move e: OptionEntry) {
     if OPTIONS[e.opt].kind != .List {
         for k in 0..entries.len() {
             if entries[k].opt == e.opt {
@@ -359,8 +365,8 @@ priv fn config_lines(path: str) -> Vec<Line> needs { std.sys.Fs } fails { Proble
     lines
 }
 
-priv fn config_entries(path: str) -> Vec<Entry> needs { std.sys.Fs } fails { Problem } {
-    let entries: Vec<Entry> = []
+priv fn config_entries(path: str) -> Vec<OptionEntry> needs { std.sys.Fs } fails { Problem } {
+    let entries: Vec<OptionEntry> = []
     for l in config_lines(path)? {
         let origin = " in $path line ${l.number}"
         let .Some(at) = find(l.key) else { fail Problem { message: "unknown option '${l.key}'$origin" } }
@@ -371,18 +377,18 @@ priv fn config_entries(path: str) -> Vec<Entry> needs { std.sys.Fs } fails { Pro
         if o.kind == .Flag {
             let v = std.text.ascii_lower_str(l.value)
             if v == "true" || v == "yes" || v == "on" || v == "1" {
-                entries.push(Entry { opt: at, value: "true", origin })
+                entries.push(OptionEntry { opt: at, value: "true", origin })
             } else if v != "false" && v != "no" && v != "off" && v != "0" && !v.is_empty() {
                 fail Problem { message: "invalid ${l.key} value '${l.value}'$origin" }
             }
         } else {
-            entries.push(Entry { opt: at, value: l.value.clone(), origin })
+            entries.push(OptionEntry { opt: at, value: l.value.clone(), origin })
         }
     }
     entries
 }
 
-priv fn config_text(entries: Vec<Entry>) -> str {
+priv fn config_text(entries: Vec<OptionEntry>) -> str {
     let display = ""
     let gource = ""
     for e in entries {

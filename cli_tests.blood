@@ -282,6 +282,7 @@ test "config file mistakes name the file and line" {
         assert problem(["--load-config", "/bad-value.conf"]) == "invalid seconds-per-day value '0': must be above 0 in /bad-value.conf line 1"
         std.sys.write_text("/bad-line.conf", "[gource]\njust words\n")?
         assert problem(["--load-config", "/bad-line.conf"]) == "invalid line 'just words' in /bad-line.conf line 2"
+        assert problem(["/bad-line.conf"]) == "invalid line 'just words' in /bad-line.conf line 2"
         std.sys.write_text("/command.conf", "save-config=/x.conf\n")?
         assert problem(["--load-config", "/command.conf"]) == "'save-config' cannot be set in a config file in /command.conf line 1"
         std.sys.write_text("/short.conf", "s=2\n")?

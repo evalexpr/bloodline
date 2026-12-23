@@ -4,5 +4,6 @@
 *.ppm
 *.mp4
 *.png
+!/assets/social.png
 __pycache__/
 .ruff_cache/

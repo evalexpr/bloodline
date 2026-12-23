@@ -1,0 +1,226 @@
+namespace bloodline
+
+// One root drives the process-wide canvas through each headless sink in turn.
+
+@derive(Copy)
+priv struct CanvasInk {
+    pub count: u64 = 0
+    pub min_x: u64 = 100000
+    pub max_x: u64 = 0
+}
+
+priv fn canvas_rgb(frame: [u8], offset: u64, width: u64, x: u64, y: u64) -> u64 {
+    let i = offset + (y * width + x) * 3
+    (frame[i].to_u64() << 16) | (frame[i + 1].to_u64() << 8) | frame[i + 2].to_u64()
+}
+
+priv fn canvas_near(got: u64, want: u64, slack: u64) -> bool {
+    let ok = true
+    for shift in [16u64, 8, 0] {
+        let a = (got >> shift) & 0xff
+        let b = (want >> shift) & 0xff
+        if a + slack < b || b + slack < a { ok = false }
+    }
+    ok
+}
+
+priv fn canvas_ink(frame: [u8], offset: u64, width: u64, height: u64) -> CanvasInk {
+    let found = CanvasInk {}
+    for y in 0..height {
+        for x in 0..width {
+            if (canvas_rgb(frame, offset, width, x, y) >> 16) > 128 {
+                found.count += 1
+                found.min_x = std.num.min(found.min_x, x)
+                found.max_x = std.num.max(found.max_x, x)
+            }
+        }
+    }
+    found
+}
+
+priv fn canvas_frame_bytes(width: u64, height: u64) -> u64 {
+    let header = "P6\n${width} ${height}\n255\n"
+    header.len() + width * height * 3
+}
+
+priv fn canvas_tiny_jpeg() -> Vec<u8> {
+    let bytes: Vec<u8> = [
+        255, 216, 255, 224, 0, 16, 74, 70, 73, 70, 0, 1, 2, 0, 0, 1, 0, 1, 0, 0, 255, 254, 0, 16,
+        76, 97, 118, 99, 54, 51, 46, 50, 52, 46, 49, 48, 48, 0, 255, 219, 0, 67, 0, 8, 4, 4, 4, 4,
+        4, 5, 5, 5, 5, 5, 5, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 7, 7, 7, 8,
+        8, 8, 7, 7, 7, 6, 6, 7, 7, 8, 8, 8, 8, 9, 9, 9, 8, 8, 8, 8, 9, 9, 10, 10,
+        10, 12, 12, 11, 11, 14, 14, 14, 17, 17, 20, 255, 196, 0, 76, 0, 1, 1, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 5, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 6, 16, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 17,
+        1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 192, 0, 17, 8, 0, 8,
+        0, 8, 3, 1, 18, 0, 2, 18, 0, 3, 18, 0, 255, 218, 0, 12, 3, 1, 0, 2, 17, 3, 17, 0,
+        63, 0, 130, 46, 196, 224, 255, 217
+    ]
+    bytes
+}
+
+test "canvas draws, encodes and fails loudly through every headless sink" {
+    provide { std.sys.Host, Canvas } {
+        let tmp = std.test.TempDir.with_prefix("bloodline-canvas")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let data = [0i32; 5]
+
+        // Calls outside an open canvas are harmless.
+        Canvas.begin(0, 1.0)
+        Canvas.dot(1.0, 1.0, 1.0, 0xffffff, 1.0)
+        assert Canvas.poll(mut data) == 0
+        assert Canvas.present() == 0
+        assert Canvas.close() == 1
+        let t0 = Canvas.now()
+        assert Canvas.now() >= t0 && t0 > 0.0
+
+        // PPM stream: primitives, invalid UTF-8, two frames.
+        let ppm = tmp.join("frames.ppm")?
+        assert Canvas.open(64, 48, 0, 0, "", "", "", ppm, 60) == 1
+        assert Canvas.open(64, 48, 0, 0, "", "", "", ppm, 60) == 0
+        assert Canvas.poll(mut data) == 0
+        Canvas.begin(0x102030, 1.0)
+        Canvas.rect(8.0, 8.0, 16.0, 16.0, 0xff0000, 1.0)
+        Canvas.dot(48.0, 24.0, 6.0, 0x00ff00, 1.0)
+        Canvas.line(-1000000000.0, 40.0, 1000000000.0, 40.0, 3.0, 0x0000ff, 1.0)
+        let broken: Vec<u8> = [255, 65, 0xc3]
+        Canvas.text(2.0, 46.0, 12.0, 0xffffff, 1.0, 0, broken)
+        Canvas.rect(30.0, 2.0, 4.0, 4.0, 0xffffff, 1.0)
+        Canvas.rect(56.0, 2.0, 4.0, 4.0, 0xffffff, 0.5)
+        assert Canvas.present() == 1
+        Canvas.begin(0x000000, 1.0)
+        assert Canvas.present() == 1
+        assert Canvas.close() == 1
+        let frames = std.sys.Fs.read(ppm)?
+        let size = canvas_frame_bytes(64, 48)
+        let header = size - 64 * 48 * 3
+        assert frames.len() == size * 2
+        assert frames[0] == 'P' && frames[1] == '6' && frames[2] == '\n'
+        assert canvas_rgb(frames, header, 64, 2, 2) == 0x102030
+        assert canvas_rgb(frames, header, 64, 16, 16) == 0xff0000
+        assert canvas_rgb(frames, header, 64, 48, 24) == 0x00ff00
+        assert canvas_rgb(frames, header, 64, 32, 40) == 0x0000ff
+        assert canvas_rgb(frames, header, 64, 31, 3) == 0xffffff
+        assert canvas_near(canvas_rgb(frames, header, 64, 57, 3), 0x889098, 2)
+        assert canvas_rgb(frames, size + header, 64, 16, 16) == 0
+
+        // Text alignment and dates, one frame each.
+        let words = tmp.join("text.ppm")?
+        assert Canvas.open(200, 60, 0, 0, "", "", "", words, 60) == 1
+        for align in [0i32, 1, 2] {
+            Canvas.begin(0, 1.0)
+            Canvas.text(100.0, 40.0, 24.0, 0xffffff, 1.0, align, "Bloodline")
+            assert Canvas.present() == 1
+        }
+        Canvas.begin(0, 1.0)
+        Canvas.date(10.0, 40.0, 24.0, 0xffffff, 1700000000, "%Y")
+        assert Canvas.present() == 1
+        Canvas.begin(0, 1.0)
+        Canvas.date(10.0, 40.0, 24.0, 0xffffff, 1700000000, "")
+        Canvas.text(100.0, 40.0, 24.0, 0xffffff, 0.0, 0, "hidden")
+        assert Canvas.present() == 1
+        assert Canvas.close() == 1
+        let text = std.sys.Fs.read(words)?
+        let step = canvas_frame_bytes(200, 60)
+        let top = step - 200 * 60 * 3
+        let left = canvas_ink(text, top, 200, 60)
+        let centre = canvas_ink(text, step + top, 200, 60)
+        let right = canvas_ink(text, step * 2 + top, 200, 60)
+        let date = canvas_ink(text, step * 3 + top, 200, 60)
+        let blank = canvas_ink(text, step * 4 + top, 200, 60)
+        assert left.count > 40 && left.min_x >= 99 && left.max_x > 150
+        assert centre.min_x + centre.max_x > 190 && centre.min_x + centre.max_x < 210
+        assert right.max_x <= 101 && right.min_x < 50
+        assert date.count > 20 && date.min_x >= 9
+        assert blank.count == 0
+
+        // Glow is a soft additive disc.
+        let soft = tmp.join("glow.ppm")?
+        assert Canvas.open(64, 48, 0, 0, "", "", "", soft, 60) == 1
+        Canvas.begin(0, 1.0)
+        Canvas.glow(32.0, 24.0, 20.0, 0xffffff, 0.5)
+        Canvas.glow(32.0, 24.0, 20.0, 0xffffff, 0.5)
+        assert Canvas.present() == 1
+        assert Canvas.close() == 1
+        let glow = std.sys.Fs.read(soft)?
+        let gh = canvas_frame_bytes(64, 48) - 64 * 48 * 3
+        assert (canvas_rgb(glow, gh, 64, 32, 24) >> 16) > 230
+        assert (canvas_rgb(glow, gh, 64, 45, 24) >> 16) < 80
+        assert canvas_rgb(glow, gh, 64, 2, 2) == 0
+
+        // PNG keeps the last presented frame, with alpha only when the background is transparent.
+        let clear = tmp.join("clear.png")?
+        assert Canvas.open(16, 16, 128, 0, "", "", "", clear, 60) == 1
+        Canvas.begin(0, 0.0)
+        Canvas.dot(8.0, 8.0, 4.0, 0xff0000, 1.0)
+        assert Canvas.present() == 1
+        Canvas.begin(0xffffff, 1.0)
+        assert Canvas.close() == 1
+        let white = tmp.join("white.png")?
+        assert Canvas.open(16, 16, 128, 0, "", "", "", white, 60) == 1
+        Canvas.begin(0xffffff, 1.0)
+        assert Canvas.present() == 1
+        assert Canvas.close() == 1
+        let clear_png = std.sys.Fs.read(clear)?
+        let white_png = std.sys.Fs.read(white)?
+        assert clear_png[1] == 'P' && clear_png[2] == 'N' && clear_png[3] == 'G'
+        assert clear_png[25] == 6 && white_png[25] == 2
+        let empty = tmp.join("empty.png")?
+        assert Canvas.open(16, 16, 128, 0, "", "", "", empty, 60) == 1
+        assert Canvas.close() == 0
+
+        // Images: natural size, scaling, tint, JPEG, transparency, and missing files.
+        let jpeg = tmp.join("tiny.jpg")?
+        std.sys.Fs.write(jpeg, canvas_tiny_jpeg())?
+        let pics = tmp.join("images.ppm")?
+        assert Canvas.open(64, 48, 0, 0, "", "", "", pics, 60) == 1
+        Canvas.begin(0, 1.0)
+        assert Canvas.image(white, 0.0, 0.0, 0.0, 0.0, 0xffffff, 1.0) == 1
+        assert Canvas.image(white, 20.0, 0.0, 8.0, 8.0, 0xff8000, 1.0) == 1
+        assert Canvas.image(white, 30.0, 0.0, 4.0, 0.0, 0xffffff, 1.0) == 1
+        assert Canvas.image(jpeg, 40.0, 0.0, 16.0, 16.0, 0xffffff, 1.0) == 1
+        assert Canvas.image(clear, 0.0, 20.0, 16.0, 16.0, 0xffffff, 1.0) == 1
+        assert Canvas.image(white, 20.0, 20.0, 8.0, 8.0, 0xffffff, 0.5) == 1
+        assert Canvas.image(tmp.join("missing.png")?, 0.0, 0.0, 4.0, 4.0, 0xffffff, 1.0) == 0
+        assert Canvas.image(ppm, 0.0, 0.0, 4.0, 4.0, 0xffffff, 1.0) == 0
+        assert Canvas.present() == 1
+        assert Canvas.close() == 1
+        let drawn = std.sys.Fs.read(pics)?
+        let ih = canvas_frame_bytes(64, 48) - 64 * 48 * 3
+        assert canvas_rgb(drawn, ih, 64, 15, 15) == 0xffffff
+        assert canvas_rgb(drawn, ih, 64, 17, 8) == 0
+        assert canvas_rgb(drawn, ih, 64, 24, 4) == 0xff8000
+        assert canvas_rgb(drawn, ih, 64, 31, 3) == 0xffffff && canvas_rgb(drawn, ih, 64, 31, 5) == 0
+        assert canvas_near(canvas_rgb(drawn, ih, 64, 48, 8), 0x3366cc, 8)
+        assert canvas_rgb(drawn, ih, 64, 8, 28) == 0xff0000 && canvas_rgb(drawn, ih, 64, 1, 21) == 0
+        assert canvas_near(canvas_rgb(drawn, ih, 64, 24, 24), 0x808080, 2)
+
+        // MP4 through ffmpeg.
+        let video = tmp.join("clip.mp4")?
+        assert Canvas.open(65, 48, 64, 0, "", "", "", video, 30) == 1
+        for i in 0..30 {
+            Canvas.begin(0x101010, 1.0)
+            Canvas.dot(i.to_f64() * 2.0, 24.0, 6.0, 0xffcc00, 1.0)
+            assert Canvas.present() == 1
+        }
+        assert Canvas.close() == 1
+        let mp4 = std.sys.Fs.read(video)?
+        assert mp4.len() > 1000 && mp4[4] == 'f' && mp4[5] == 't' && mp4[6] == 'y' && mp4[7] == 'p'
+
+        // Failures report and return 0.
+        assert Canvas.open(64, 48, 0, 0, "", "", "", "/nonexistent-bloodline/x.ppm", 60) == 0
+        assert Canvas.open(64, 48, 64 | 128, 0, "", "", "", video, 60) == 0
+        assert Canvas.open(0, 48, 0, 0, "", "", "", ppm, 60) == 0
+        assert Canvas.open(64, 48, 0, 0, "", "", tmp.join("no-font.ttf")?, ppm, 60) == 0
+        assert Canvas.open(64, 48, 64, 0, "", "", "", "/nonexistent-bloodline/x.mp4", 30) == 1
+        let delivered = true
+        for i in 0..200 {
+            Canvas.begin(0, 1.0)
+            if Canvas.present() == 0 { delivered = false }
+        }
+        let finished = Canvas.close() == 1
+        assert !(delivered && finished)
+        assert Canvas.close() == 1
+
+    }
+}

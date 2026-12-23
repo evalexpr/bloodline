@@ -1,0 +1,488 @@
+namespace bloodline
+
+priv fn world_t_change(t: i64, user: str, action: Action, path: str) -> Change {
+    Change { time: t, user: user.clone(), action, path: path.clone() }
+}
+
+priv fn world_t_add(mut w: World, t: i64, user: str, path: str, s: Settings) needs { Math } {
+    apply_change(mut w, world_t_change(t, user, .Add, path), s)
+}
+
+priv fn world_t_run(mut w: World, seconds: f64, s: Settings) needs { Math } {
+    let steps = (seconds * 60.0).to_u64()
+    for _ in 0..steps {
+        advance(mut w, 1.0 / 60.0, false, s)
+    }
+}
+
+priv fn world_t_dir(w: World, path: str) -> u64 {
+    w.dir_index.lookup(path) ?? 999999
+}
+
+priv fn world_t_file(w: World, path: str) -> u64 {
+    w.file_index.lookup(path) ?? 999999
+}
+
+priv fn world_t_sane(v: f64) -> bool {
+    v == v && v < 10000000.0 && v > -10000000.0
+}
+
+priv fn check_world_finite(w: World) -> bool {
+    for d in w.dirs {
+        if !world_t_sane(d.x) || !world_t_sane(d.y) || !world_t_sane(d.cx) || !world_t_sane(d.cy) || !world_t_sane(d.radius) {
+            return false
+        }
+    }
+    for f in w.files {
+        if !world_t_sane(f.x) || !world_t_sane(f.y) || !world_t_sane(f.alpha) {
+            return false
+        }
+    }
+    for u in w.users {
+        if !world_t_sane(u.x) || !world_t_sane(u.y) || !world_t_sane(u.alpha) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn world_t_dist(ax: f64, ay: f64, bx: f64, by: f64) -> f64 needs { Math } {
+    Math.sqrt((ax - bx) * (ax - bx) + (ay - by) * (ay - by))
+}
+
+test "the tree compresses single-child chains and keeps the root at index 0" {
+    provide { Math } {
+        let w = World {}
+        let s = Settings {}
+        world_t_add(mut w, 1, "Ada", "src/a/x.c", s)
+        assert w.dirs.len() == 1 && w.dirs[0].path == "src/a/"
+        world_t_add(mut w, 2, "Ada", "src/b/y.c", s)
+        assert w.dirs[0].path == "src/"
+        let a = world_t_dir(w, "src/a/")
+        let b = world_t_dir(w, "src/b/")
+        assert a != 0 && b != 0 && w.dirs[a].parent == 0 && w.dirs[b].parent == 0
+        assert w.dirs[a].name == "a" && w.dirs[b].name == "b"
+        assert w.files[world_t_file(w, "src/a/x.c")].dir == a
+        world_t_add(mut w, 3, "Lin", "/README", s)
+        let top = world_t_dir(w, "src/")
+        assert w.dirs[0].path == "" && top != 0 && w.dirs[top].name == "src"
+        assert w.dirs[a].parent == top && w.dirs[b].parent == top
+        assert w.files[world_t_file(w, "README")].dir == 0
+        world_t_add(mut w, 4, "Lin", "lib/deep/er/z.c", s)
+        let er = world_t_dir(w, "lib/deep/er/")
+        assert w.dirs[er].parent == 0 && w.dirs[er].name == "lib/deep/er"
+        world_t_add(mut w, 5, "Lin", "lib/deep/other/q.c", s)
+        let deep = world_t_dir(w, "lib/deep/")
+        let other = world_t_dir(w, "lib/deep/other/")
+        assert w.dirs[deep].parent == 0 && w.dirs[deep].name == "lib/deep"
+        assert w.dirs[er].parent == deep && w.dirs[er].name == "er"
+        assert w.dirs[other].parent == deep && w.dirs[other].name == "other"
+        advance(mut w, 1.0 / 60.0, false, s)
+        assert w.dirs[er].depth == 2 && w.dirs[deep].depth == 1 && w.dirs[0].depth == 0
+        assert w.users.len() == 2 && w.files.len() == 5
+    }
+}
+
+test "files stay hidden until a beam reaches them and then fade in" {
+    provide { Math } {
+        let w = World {}
+        let s = Settings {}
+        world_t_add(mut w, 1, "Ada", "README.md", s)
+        world_t_add(mut w, 1, "Ada", "src/main.c", s)
+        advance(mut w, 1.0 / 60.0, false, s)
+        let f = world_t_file(w, "src/main.c")
+        assert w.files[f].alpha == 0.0 && w.beams.is_empty()
+        let seen = false
+        let beam_ok = true
+        for _ in 0..90 {
+            advance(mut w, 1.0 / 60.0, false, s)
+            for beam in w.beams {
+                seen = true
+                if beam.user != 0 || beam.alpha <= 0.0 || beam.alpha > 1.0 || !(beam.action is .Add) || beam.colour != 0x00ff00 {
+                    beam_ok = false
+                }
+            }
+        }
+        assert seen && beam_ok
+        assert w.files[f].shown && w.files[f].alpha > 0.0 && w.files[f].alpha <= 1.0
+        let src = world_t_dir(w, "src/")
+        assert w.dirs[src].placed && w.dirs[src].visible && w.dirs[src].alpha > 0.0
+        world_t_run(mut w, 2.0, s)
+        assert w.files[f].alpha == 1.0 && w.beams.is_empty()
+        assert w.files[f].colour == w.files[f].base && w.files[f].age > 1.0
+        assert w.files[f].x == w.dirs[src].x + w.files[f].rx
+    }
+}
+
+test "deleting files fades them out, reaps the dir and reuses the path's slot" {
+    provide { Math } {
+        let w = World {}
+        let s = Settings {}
+        world_t_add(mut w, 1, "Ada", "README", s)
+        world_t_add(mut w, 1, "Ada", "src/a.c", s)
+        world_t_add(mut w, 1, "Ada", "src/b.c", s)
+        world_t_run(mut w, 2.0, s)
+        let a = world_t_file(w, "src/a.c")
+        let src = world_t_dir(w, "src/")
+        assert w.files[a].alpha == 1.0 && w.file_count == 3
+        apply_change(mut w, world_t_change(5, "Ada", .Delete, "src/a.c"), s)
+        let red = false
+        for _ in 0..240 {
+            advance(mut w, 1.0 / 60.0, false, s)
+            for beam in w.beams {
+                if beam.action is .Delete && beam.file == a {
+                    red = true
+                }
+            }
+        }
+        assert red && !w.files[a].live && w.files[a].alpha == 0.0 && w.file_count == 2
+        assert w.dirs[src].live && w.dirs[src].leaves.len() == 1
+        apply_change(mut w, world_t_change(6, "Ada", .Delete, "src/b.c"), s)
+        world_t_run(mut w, 6.0, s)
+        assert !w.dirs[src].live && w.dirs[src].alpha == 0.0
+        assert w.dirs[0].kids.is_empty() && w.dirs[0].live
+        world_t_add(mut w, 7, "Ada", "src/a.c", s)
+        assert world_t_file(w, "src/a.c") == a && w.files[a].live
+        assert world_t_dir(w, "src/") == src && w.dirs[src].live && w.files[a].dir == src
+        world_t_run(mut w, 1.0, s)
+        assert w.files[a].shown
+    }
+}
+
+test "a directory delete removes every file below it" {
+    provide { Math } {
+        let w = World {}
+        let s = Settings {}
+        world_t_add(mut w, 1, "Ada", "README", s)
+        world_t_add(mut w, 1, "Ada", "src/a/x.c", s)
+        world_t_add(mut w, 1, "Ada", "src/a/y.c", s)
+        world_t_add(mut w, 1, "Ada", "src/b/z.c", s)
+        world_t_run(mut w, 2.0, s)
+        apply_change(mut w, world_t_change(2, "Lin", .Delete, "src/a/"), s)
+        apply_change(mut w, world_t_change(2, "Lin", .Modify, "src/nothing/"), s)
+        world_t_run(mut w, 7.0, s)
+        assert !w.files[world_t_file(w, "src/a/x.c")].live && !w.files[world_t_file(w, "src/a/y.c")].live
+        assert w.files[world_t_file(w, "src/b/z.c")].live && w.files[world_t_file(w, "README")].live
+        assert !w.dirs[world_t_dir(w, "src/a/")].live
+    }
+}
+
+test "max files caps the files in circulation" {
+    provide { Math } {
+        let w = World {}
+        let s = Settings { max_files: 2 }
+        world_t_add(mut w, 1, "Ada", "a.c", s)
+        world_t_add(mut w, 1, "Ada", "b.c", s)
+        world_t_add(mut w, 1, "Ada", "c.c", s)
+        assert w.file_count == 2 && w.files.len() == 2 && world_t_file(w, "c.c") == 999999
+        apply_change(mut w, world_t_change(2, "Ada", .Modify, "a.c"), s)
+        assert w.users[0].waiting == 3
+    }
+}
+
+test "idle files are removed after file_idle_time and at the end" {
+    provide { Math } {
+        let w = World {}
+        let s = Settings { file_idle_time: 1.0 }
+        world_t_add(mut w, 1, "Ada", "a.c", s)
+        world_t_run(mut w, 1.0, s)
+        assert w.files[0].shown
+        world_t_run(mut w, 3.0, s)
+        assert !w.files[0].live
+        let e = World {}
+        let t = Settings { file_idle_time_at_end: 1.0 }
+        world_t_add(mut e, 1, "Ada", "a.c", t)
+        world_t_run(mut e, 4.0, t)
+        assert e.files[0].live && e.files[0].alpha == 1.0
+        for _ in 0..180 {
+            advance(mut e, 1.0 / 60.0, true, t)
+        }
+        assert !e.files[0].live
+    }
+}
+
+test "max_file_lag 0 starts every queued action at once" {
+    provide { Math } {
+        let w = World {}
+        let s = Settings { max_file_lag: 0.0 }
+        for i in 0..20 {
+            world_t_add(mut w, 1, "Ada", "dir/f$i.c", s)
+        }
+        advance(mut w, 1.0 / 60.0, false, s)
+        assert w.beams.len() == 20 && w.users[0].waiting == 0
+        let slow = World {}
+        let t = Settings {}
+        for i in 0..20 {
+            world_t_add(mut slow, 1, "Ada", "dir/f$i.c", t)
+        }
+        advance(mut slow, 1.0 / 60.0, false, t)
+        assert slow.beams.is_empty() && slow.users[0].waiting == 20
+    }
+}
+
+test "users fly to their work without breaking max speed, then fade and expire" {
+    provide { Math } {
+        let w = World {}
+        let s = Settings { max_user_speed: 120.0 }
+        world_t_add(mut w, 1, "Ada", "README", s)
+        for d in 0..6 {
+            for i in 0..8 {
+                world_t_add(mut w, 1, "Ada", "mod$d/f$i.c", s)
+            }
+        }
+        world_t_run(mut w, 6.0, s)
+        world_t_add(mut w, 2, "Lin", "far/away/x.c", s)
+        let lin = 1
+        assert w.users[lin].live
+        let fast = false
+        let moved: f64 = 0.0
+        for _ in 0..300 {
+            let x = w.users[lin].x
+            let y = w.users[lin].y
+            advance(mut w, 1.0 / 60.0, false, s)
+            let step = world_t_dist(x, y, w.users[lin].x, w.users[lin].y)
+            moved += step
+            if step > 120.0 / 60.0 + 0.000001 {
+                fast = true
+            }
+        }
+        assert !fast && moved > 0.0 && check_world_finite(w)
+        let f = world_t_file(w, "far/away/x.c")
+        assert w.files[f].shown
+        assert w.users[lin].alpha > 0.0 && w.users[lin].label >= 0.0
+        world_t_run(mut w, 16.0, s)
+        assert !w.users[lin].live && w.users[lin].alpha == 0.0 && w.idle > 5.0
+        world_t_add(mut w, 3, "Lin", "far/away/x.c", s)
+        assert w.users[lin].live && w.users.len() == 2
+    }
+}
+
+test "layout fans sibling dirs apart and rings files inside their dir" {
+    provide { Math } {
+        let w = World {}
+        let s = Settings { max_file_lag: 0.5 }
+        for i in 0..12 {
+            world_t_add(mut w, 1, "Ada", "top$i.txt", s)
+        }
+        for d in 0..6 {
+            for i in 0..10 {
+                world_t_add(mut w, 1, "Ada", "pkg$d/file$i.rs", s)
+            }
+        }
+        world_t_run(mut w, 14.0, s)
+        assert check_world_finite(w)
+        let close = false
+        for a in 0..6 {
+            let da = world_t_dir(w, "pkg$a/")
+            assert w.dirs[da].visible && w.dirs[da].parent == 0
+            let pd = world_t_dist(w.dirs[da].x, w.dirs[da].y, 0.0, 0.0)
+            if pd < w.dirs[0].inner {
+                close = true
+            }
+            for b in 0..6 {
+                if a != b {
+                    let db = world_t_dir(w, "pkg$b/")
+                    let dd = world_t_dist(w.dirs[da].x, w.dirs[da].y, w.dirs[db].x, w.dirs[db].y)
+                    if dd < 0.5 * (w.dirs[da].radius + w.dirs[db].radius) {
+                        close = true
+                    }
+                }
+            }
+        }
+        assert !close
+        let d0 = world_t_dir(w, "pkg0/")
+        let crowd = false
+        let outside = false
+        for i in w.dirs[d0].leaves {
+            let fi = w.files[i]
+            if world_t_dist(fi.x, fi.y, w.dirs[d0].x, w.dirs[d0].y) > w.dirs[d0].radius {
+                outside = true
+            }
+            for j in w.dirs[d0].leaves {
+                if i != j && world_t_dist(fi.x, fi.y, w.files[j].x, w.files[j].y) < 4.0 {
+                    crowd = true
+                }
+            }
+        }
+        assert !crowd && !outside && w.dirs[d0].shown == 10
+        assert w.dir_box.set && w.dir_box.hi_x > w.dir_box.lo_x && w.dir_box.hi_y > w.dir_box.lo_y
+    }
+}
+
+test "elasticity and large frame steps stay finite" {
+    provide { Math } {
+        let w = World {}
+        let s = Settings { elasticity: 0.8 }
+        let wild = World {}
+        let t = Settings { elasticity: 500.0 }
+        for d in 0..5 {
+            for i in 0..5 {
+                world_t_add(mut w, 1, "Ada", "a$d/b/c$i/f.c", s)
+                world_t_add(mut wild, 1, "Ada", "a$d/b/c$i/f.c", t)
+            }
+        }
+        for _ in 0..100 {
+            advance(mut w, 0.5, false, s)
+        }
+        advance(mut w, 0.0, false, s)
+        assert check_world_finite(w) && w.time > 13.0 && w.time < 13.4
+        world_t_run(mut wild, 10.0, t)
+        assert check_world_finite(wild)
+    }
+}
+
+test "replays are deterministic" {
+    provide { Math } {
+        let a = World {}
+        let b = World {}
+        let s = Settings {}
+        for i in 0..30 {
+            world_t_add(mut a, 1, "Ada", "x${i % 4}/y${i % 3}/f$i.c", s)
+            world_t_add(mut b, 1, "Ada", "x${i % 4}/y${i % 3}/f$i.c", s)
+        }
+        world_t_run(mut a, 5.0, s)
+        world_t_run(mut b, 5.0, s)
+        let same = a.dirs.len() == b.dirs.len()
+        for i in 0..a.dirs.len() {
+            if a.dirs[i].x != b.dirs[i].x || a.dirs[i].y != b.dirs[i].y {
+                same = false
+            }
+        }
+        assert same && a.users[0].x == b.users[0].x
+    }
+}
+
+test "colours hash by extension and seed, recolour keeps custom colours" {
+    provide { Math } {
+        assert world_ext_colour("c", 31) != world_ext_colour("h", 31)
+        assert world_ext_colour("c", 31) != world_ext_colour("c", 32)
+        assert world_ext_colour("", 31) == 0xffffff && world_ext_colour("rs", 7) == world_ext_colour("rs", 7)
+        assert world_user_colour("Ada", 31) != world_user_colour("Lin", 31)
+        assert world_action_colour(.Add) == 0x00ff00 && world_action_colour(.Delete) == 0xff0000
+        let w = World {}
+        let s = Settings {}
+        world_t_add(mut w, 1, "Ada", "a.c", s)
+        apply_change(mut w, Change { time: 1, user: "Ada", action: .Add, path: "b.c", colour: .Some(0x123456) }, s)
+        world_t_run(mut w, 3.0, s)
+        assert w.files[0].base == world_ext_colour("c", 31) && w.files[1].base == 0x123456
+        assert w.files[1].colour == 0x123456
+        let old = w.users[0].colour
+        recolour(mut w, 99)
+        assert w.files[0].base == world_ext_colour("c", 99) && w.files[1].base == 0x123456
+        assert w.users[0].colour != old && w.seed == 99
+        apply_change(mut w, Change { time: 2, user: "Ada", action: .Modify, path: "a.c", colour: .Some(0xabcdef) }, s)
+        world_t_run(mut w, 2.0, s)
+        assert w.files[0].base == 0xabcdef && w.files[0].custom
+        let t = Settings { hash_seed: 5 }
+        let v = World {}
+        world_t_add(mut v, 1, "Ada", "a.c", t)
+        assert v.files[0].base == world_ext_colour("c", 5)
+    }
+}
+
+test "a file that becomes a directory is replaced by the directory" {
+    provide { Math } {
+        let w = World {}
+        let s = Settings {}
+        world_t_add(mut w, 1, "Ada", "docs", s)
+        world_t_add(mut w, 1, "Ada", "README", s)
+        world_t_run(mut w, 1.0, s)
+        world_t_add(mut w, 2, "Ada", "docs/guide.md", s)
+        world_t_run(mut w, 3.0, s)
+        let old = world_t_file(w, "docs")
+        assert !w.files[old].live
+        assert w.files[world_t_file(w, "docs/guide.md")].live
+        world_t_add(mut w, 3, "Ada", "docs", s)
+        assert !w.files[old].live
+    }
+}
+
+test "labels follow recent changes, depth limits and highlights" {
+    provide { Math } {
+        let w = World {}
+        let s = Settings {}
+        world_t_add(mut w, 1, "Ada", "README", s)
+        world_t_add(mut w, 1, "Ada", "a/b.c", s)
+        world_t_add(mut w, 1, "Ada", "a/deep/c.c", s)
+        world_t_run(mut w, 2.0, s)
+        let a = world_t_dir(w, "a/")
+        let deep = world_t_dir(w, "a/deep/")
+        let f = world_t_file(w, "a/b.c")
+        assert w.dirs[a].label > 0.0 && w.dirs[0].label == 0.0
+        assert w.files[f].label > 0.0 && w.users[0].label > 0.0
+        world_t_run(mut w, 6.0, s)
+        assert w.dirs[a].label == 0.0 && w.files[f].label == 0.0
+        let hi = Settings { highlight_dirs: true, dir_name_depth: 1 }
+        advance(mut w, 1.0 / 60.0, false, hi)
+        assert w.dirs[a].label > 0.9 && w.dirs[deep].label == 0.0
+        let colour_fresh = w.dirs[a].colour
+        assert colour_fresh != 0
+    }
+}
+
+
+test "the overlap grid finds the same pushes as the brute-force pass" {
+    provide { Math } {
+        let w = World {}
+        let s = Settings { max_file_lag: 0.2 }
+        for a in 0..8 {
+            for b in 0..6 {
+                for i in 0..3 {
+                    world_t_add(mut w, 1, "Ada", "m$a/s$b/f$i.c", s)
+                }
+                world_t_add(mut w, 1, "Ada", "m$a/s$b/deep/x.c", s)
+            }
+        }
+        world_t_run(mut w, 1.5, s)
+        let items = world_dir_items(w)
+        assert items.len() > 48
+        let g = w.clone()
+        let b = w.clone()
+        for d in mut g.dirs {
+            d.ax = 0.0
+            d.ay = 0.0
+        }
+        for d in mut b.dirs {
+            d.ax = 0.0
+            d.ay = 0.0
+        }
+        world_dir_overlaps(mut g, items)
+        world_dir_overlaps_brute(mut b, items)
+        let same = true
+        let pushed: u64 = 0
+        for i in 0..g.dirs.len() {
+            let ref = b.dirs[i].ax * b.dirs[i].ax + b.dirs[i].ay * b.dirs[i].ay
+            let dx = g.dirs[i].ax - b.dirs[i].ax
+            let dy = g.dirs[i].ay - b.dirs[i].ay
+            if dx * dx + dy * dy > 0.000000001 * (1.0 + ref) {
+                same = false
+            }
+            if ref > 0.0 {
+                pushed += 1
+            }
+        }
+        assert same && pushed > 10
+    }
+}
+
+test "a file re-added just as its delete fade ends comes back" {
+    provide { Math } {
+        let w = World {}
+        let s = Settings {}
+        world_t_add(mut w, 1, "Ada", "README", s)
+        world_t_add(mut w, 1, "Ada", "src/a.c", s)
+        world_t_run(mut w, 2.0, s)
+        let f = world_t_file(w, "src/a.c")
+        apply_change(mut w, world_t_change(5, "Ada", .Delete, "src/a.c"), s)
+        let guard: u64 = 0
+        while !w.files[f].expired && guard < 900 {
+            advance(mut w, 1.0 / 60.0, false, s)
+            guard += 1
+        }
+        assert w.files[f].expired && w.files[f].live
+        world_t_add(mut w, 6, "Ada", "src/a.c", s)
+        assert !w.files[f].expired && w.expired.is_empty() && w.files[f].alpha == 0.0
+        world_t_run(mut w, 3.0, s)
+        assert w.files[f].live && w.files[f].shown && w.files[f].alpha == 1.0
+    }
+}

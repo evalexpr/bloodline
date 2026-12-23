@@ -1,0 +1,216 @@
+namespace bloodline
+
+@derive(Copy)
+priv struct Box2 {
+    x: f64
+    y: f64
+    w: f64
+    h: f64
+}
+
+priv fn label(mut used: Vec<Box2>, x: f64, y: f64, size: f64, colour: u32, alpha: f64, name: str, priority: bool) needs { Canvas } {
+    if name.is_empty() || alpha < 0.04 { return }
+    let w = name.len().to_f64() * size * 0.32 + 5.0
+    if !priority {
+        if used.len() >= 96 { return }
+        for b in used {
+            if (b.y - y).abs() < (b.h + size) * 0.55 && (b.x - x).abs() < b.w + w { return }
+        }
+    }
+    used.push(Box2 { x, y, w, h: size })
+    Canvas.text(x, y + 1.5, size, 0x020612, alpha * 0.92, 1, name)
+    Canvas.text(x, y, size, colour, alpha, 1, name)
+}
+
+priv fn bloom(s: Settings, x: f64, y: f64, radius: f64, colour: u32, alpha: f64) needs { Canvas } {
+    if s.bloom_multiplier > 0.0 && s.bloom_intensity > 0.0 && !s.hide.contains("bloom") {
+        Canvas.glow(x, y, radius * s.bloom_multiplier, colour, std.num.min(1.0, alpha * s.bloom_intensity))
+    }
+}
+
+priv fn draw_tree(world: World, p: Projection, s: Settings) needs { Canvas, Math } {
+    if s.hide.contains("tree") { return }
+    let root = !s.hide.contains("root")
+    let size = std.num.clamp(Math.sqrt(p.a * p.a + p.b * p.b), 0.25, 1.0)
+    for i in 0..world.dirs.len() {
+        let d = world.dirs[i]
+        if d.alpha <= 0.0 || (i == 0 && !root) { continue }
+        let (x, y) = project(p, d.x, d.y)
+        if i != 0 && (root || d.parent != 0) {
+            let parent = world.dirs[d.parent]
+            let (a, b) = project(p, parent.x, parent.y)
+            let width = std.num.max(0.65, size * (4.2 - d.depth.to_f64() * 0.65))
+            Canvas.line(a, b, x, y, width + 2.0 * size, 0x060b15, 0.4 * d.alpha)
+            Canvas.line(a, b, x, y, width, 0x7a99b9, 0.48 * d.alpha)
+        }
+        bloom(s, x, y, 32.0 * size, 0x88b8ff, d.alpha * 0.32)
+        Canvas.dot(x, y, size * if i == 0 { 5.0 } else { 3.0 }, 0xb3c7de, d.alpha)
+    }
+}
+
+priv fn draw_links(world: World, p: Projection, s: Settings) needs { Canvas } {
+    if s.hide.contains("users") || s.hide.contains("files") { return }
+    let strength = std.num.min(1.0, 24.0 / std.num.max(1.0, world.beams.len().to_f64()))
+    for beam in world.beams {
+        let u = world.users[beam.user]
+        let f = world.files[beam.file]
+        let (x, y) = project(p, u.x, u.y)
+        let (a, b) = project(p, f.x, f.y)
+        let c: u32 = match beam.action { .Add => 0x48fac0, .Modify => 0xffce68, .Delete => 0xff536e }
+        let opacity = beam.alpha * u.alpha * strength
+        Canvas.line(x, y, a, b, 5.0, c, opacity * 0.15)
+        Canvas.line(x, y, a, b, 1.6, c, opacity * 0.92)
+        Canvas.dot(a + (x - a) * beam.alpha, b + (y - b) * beam.alpha, 2.5, c, opacity)
+    }
+}
+
+priv fn draw_files(world: World, p: Projection, v: View, s: Settings) needs { Canvas } {
+    if s.hide.contains("files") { return }
+    let k = v.scale * v.zoom
+    let radius = std.num.clamp(4.3 * k, 0.65, 8.5)
+    let density = std.num.clamp(k * 1.5, 0.15, 1.0)
+    let edges = !s.hide.contains("tree")
+    let root = !s.hide.contains("root")
+    for i in 0..world.files.len() {
+        let f = world.files[i]
+        if f.alpha <= 0.0 { continue }
+        let (x, y) = project(p, f.x, f.y)
+        if x < -50.0 || x > s.width.to_f64() + 50.0 || y < -50.0 || y > s.height.to_f64() + 50.0 { continue }
+        if edges && (root || f.dir != 0) {
+            let dir = world.dirs[f.dir]
+            let (a, b) = project(p, dir.x, dir.y)
+            Canvas.line(a, b, x, y, 0.85, f.colour, f.alpha * 0.24)
+        }
+        let flash = density * std.num.max(0.0, 1.0 - f.age * 1.8)
+        let r = radius * (1.0 + 0.5 * flash)
+        bloom(s, x, y, r * 4.8, f.colour, f.alpha * density * (0.58 + flash))
+        if v.selected == Focus.File(i) || v.hovered == Focus.File(i) {
+            Canvas.dot(x, y, r + 3.0, s.selection_colour, 1.0)
+        }
+        Canvas.dot(x, y, r, f.colour, f.alpha)
+        Canvas.dot(x - 0.12 * r, y - 0.18 * r, r * 0.6, 0xffffff, (0.17 + flash * 0.7) * f.alpha)
+    }
+}
+
+priv fn avatar(u: User, x: f64, y: f64, r: f64, s: Settings) needs { Canvas } {
+    let tint = if s.colour_images { u.colour } else { 0xffffffu32 }
+    if !s.user_image_dir.is_empty() && !u.name.contains("/") && !u.name.contains("\\") {
+        for ext in ["png", "jpg", "jpeg"] {
+            let path = "${s.user_image_dir}/${u.name}.$ext"
+            if Canvas.image(path, x - r, y - r, r * 2.0, r * 2.0, tint, u.alpha) == 1 { return }
+        }
+    }
+    if !s.default_user_image.is_empty() && Canvas.image(s.default_user_image, x - r, y - r, r * 2.0, r * 2.0, tint, u.alpha) == 1 { return }
+    Canvas.dot(x, y, r, u.colour, u.alpha)
+    Canvas.dot(x, y, r * 0.88, 0x101b30, u.alpha)
+    Canvas.dot(x, y - 0.29 * r, r * 0.32, u.colour, u.alpha)
+    Canvas.line(x - 0.29 * r, y + r * 0.41, x + 0.29 * r, y + r * 0.41, r * 0.47, u.colour, u.alpha)
+}
+
+priv fn draw_labels(world: World, p: Projection, v: View, s: Settings) needs { Canvas } {
+    let used: Vec<Box2> = []
+    let radius = s.user_scale * if s.fixed_user_size { 14.0 } else { std.num.clamp(v.scale * v.zoom * 13.0, 8.0, 22.0) }
+    for i in 0..world.users.len() {
+        let u = world.users[i]
+        if u.alpha <= 0.0 { continue }
+        let (x, y) = project(p, u.x, u.y)
+        let selected = v.selected == Focus.Person(i) || v.hovered == Focus.Person(i)
+        let lit = s.highlight_users || s.highlight_user.contains(u.name)
+        let colour = if selected { s.selection_colour } else if lit { s.highlight_colour } else { 0xffffffu32 }
+        if !s.hide.contains("users") {
+            bloom(s, x, y, radius * 3.0, u.colour, u.alpha)
+            if selected { Canvas.dot(x, y, radius + 3.0, colour, u.alpha) }
+            avatar(u, x, y, radius, s)
+        }
+        if !s.hide.contains("usernames") {
+            label(mut used, x, y - radius - 6.0, s.user_font_size * s.font_scale, colour, if selected { u.alpha } else { u.label }, u.name, selected || lit)
+        }
+        if !s.hide.contains("users") { used.push(Box2 { x, y, w: radius, h: radius * 2.0 }) }
+    }
+    if !s.hide.contains("dirnames") {
+        for i in 1..world.dirs.len() {
+            let d = world.dirs[i]
+            if d.alpha <= 0.0 || (s.dir_name_depth > 0 && d.depth > s.dir_name_depth) { continue }
+            let parent = world.dirs[d.parent]
+            let a = s.dir_name_position
+            let (x, y) = project(p, parent.x * (1.0 - a) + d.x * a, parent.y * (1.0 - a) + d.y * a)
+            let colour = if s.highlight_dirs { s.highlight_colour } else { s.dir_colour }
+            label(mut used, x, y - 5.0, s.dir_font_size * s.font_scale, colour, d.label, d.name, s.highlight_dirs)
+        }
+    }
+    if s.hide.contains("filenames") { return }
+    for i in 0..world.files.len() {
+        let f = world.files[i]
+        let lit = v.selected == Focus.File(i) || v.hovered == Focus.File(i)
+        if f.alpha <= 0.0 || (!lit && f.age > s.filename_time) { continue }
+        let (x, y) = project(p, f.x, f.y)
+        let colour = if lit { s.selection_colour } else { s.filename_colour }
+        let opacity = if lit { 1.0 } else { f.alpha * std.num.min(0.85, s.filename_time - f.age) }
+        let name = if s.file_extensions && !(f.ext.is_empty() && s.file_extension_fallback) { f.ext.clone() } else { f.name.clone() }
+        label(mut used, x, y + 9.0 + s.file_font_size * s.font_scale, s.file_font_size * s.font_scale, colour, opacity, name, lit)
+    }
+}
+
+priv fn legend(world: World, s: Settings) needs { Canvas } {
+    let keys: Map<str, u32> = Map.new()
+    let size = 13.0 * s.font_scale
+    let y = 70.0
+    for file in world.files {
+        if file.alpha < 0.1 || keys.contains(file.ext) || file.ext.is_empty() { continue }
+        keys.insert(file.ext.clone(), file.base)
+        Canvas.dot(29.0, y - size * 0.32, size * 0.34, file.base, 1.0)
+        Canvas.text(42.0, y, size, s.font_colour, 0.95, 0, file.ext)
+        y += size + 8.0
+        if y >= s.height.to_f64() - 60.0 { break }
+    }
+}
+
+priv fn overlay(r: Replay, h: History, v: View, s: Settings) needs { Canvas } {
+    let w = s.width.to_f64()
+    let height = s.height.to_f64()
+    let size = s.font_scale * s.font_size
+    if !s.hide.contains("date") { Canvas.date(24.0, 20.0 + size, size, s.font_colour, r.clock.to_i64(), s.date_format) }
+    if !s.title.is_empty() { Canvas.text(w - 24.0, 20.0 + size, size, s.font_colour, 1.0, 2, s.title) }
+    if s.key { legend(r.world, s) }
+    if !s.logo.is_empty() {
+        let offset = s.logo_offset.split("x")
+        if offset.len() == 2 {
+            let x = std.num.parse_f64(offset[0]) ?? 0.0
+            let y = std.num.parse_f64(offset[1]) ?? 0.0
+            let _ = Canvas.image(s.logo, x, y, 0.0, 0.0, 0xffffff, 1.0)
+        }
+    }
+    if r.caption > 0 && r.caption_age < s.caption_duration {
+        let a = std.num.min(1.0, (s.caption_duration - r.caption_age) * 3.0)
+        let pos = if s.caption_offset == 0.0 { w * 0.5 } else { s.caption_offset }
+        Canvas.text(pos, height - 52.0, s.caption_size * s.font_scale, s.caption_colour, a, if s.caption_offset == 0.0 { 1 } else { 0 }, h.captions[r.caption - 1].text)
+    }
+    if !s.hide.contains("progress") {
+        let x = 24.0 + (w - 48.0) * progress(r)
+        Canvas.line(24.0, height - 20.0, w - 24.0, height - 20.0, 3.0, 0x405069, 0.8)
+        Canvas.line(24.0, height - 20.0, x, height - 20.0, 3.0, 0xff637d, 1.0)
+        Canvas.dot(x, height - 20.0, 4.5, 0xff94a6, 1.0)
+    }
+    if r.paused { Canvas.text(w * 0.5, size + 20.0, size, s.highlight_colour, 1.0, 1, "Paused") }
+    if v.splash > 0.0 {
+        Canvas.text(w * 0.5, height * 0.5, 38.0, 0xff637d, std.num.min(1.0, v.splash), 1, "Bloodline")
+    }
+    if v.hovered is .File(i) {
+        Canvas.text(24.0, height - 42.0, 14.0, s.selection_colour, 1.0, 0, r.world.files[i].path)
+    }
+}
+
+pub fn render(r: Replay, h: History, mut v: View, s: Settings, dt: f64) needs { Canvas, Math } {
+    Canvas.begin(s.background_colour, if s.transparent { 0.0 } else { 1.0 })
+    if !s.background_image.is_empty() {
+        let _ = Canvas.image(s.background_image, 0.0, 0.0, s.width.to_f64(), s.height.to_f64(), 0xffffff, 1.0)
+    }
+    let p = camera(mut v, r.world, s, dt)
+    v.hovered = pick(r.world, p, v, s)
+    v.splash = std.num.max(0.0, v.splash - dt)
+    draw_tree(r.world, p, s)
+    draw_files(r.world, p, v, s)
+    draw_links(r.world, p, s)
+    draw_labels(r.world, p, v, s)
+    overlay(r, h, v, s)
+}

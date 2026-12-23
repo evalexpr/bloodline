@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" role="img" aria-label="Bloodline">
+  <rect width="128" height="128" rx="26" fill="#101010"/>
+  <path fill="#ed2645" d="M60 13Q64 7 68 13L101 64A43 43 0 1 1 27 64Z"/>
+  <path d="M56 92V55M56 85C56 72 80 81 80 65" stroke="#101010" stroke-width="7" fill="none"/>
+  <g fill="#101010">
+    <circle cx="56" cy="52" r="8"/>
+    <circle cx="80" cy="63" r="8"/>
+    <circle cx="56" cy="93" r="8"/>
+  </g>
+</svg>

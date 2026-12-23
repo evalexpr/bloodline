@@ -1,0 +1,114 @@
+namespace bloodline
+
+priv fn window_flags(s: Settings) -> i32 {
+    let flags: i32 = 0
+    if s.fullscreen { flags += 1 }
+    if s.frameless { flags += 2 }
+    if s.high_dpi { flags += 4 }
+    if s.fixed_window { flags += 8 }
+    if s.no_vsync { flags += 16 }
+    if s.multi_sampling { flags += 32 }
+    let path = std.text.ascii_lower_str(s.output)
+    if path.ends_with(".mp4") { flags += 64 }
+    if path.ends_with(".png") { flags += 128 }
+    flags
+}
+
+priv fn play(mut s: Settings, h: History) needs { Canvas, Math, std.sys.Clock } fails { Problem } {
+    let out = if s.output.is_empty() { s.output_ppm_stream.clone() } else { s.output.clone() }
+    let headless = !out.is_empty()
+    let still = std.text.ascii_lower_str(s.output).ends_with(".png")
+    if headless && s.looping && s.stop_at_time == 0.0 && out != "-" {
+        fail Problem { message: "use --stop-at-time to bound a looping export" }
+    }
+    if headless && !s.hide.contains("progress") { s.hide.push("progress") }
+    if s.duration > 0.0 && s.max_file_lag > s.duration * 0.075 {
+        s.max_file_lag = s.duration * 0.075
+    }
+    let r = start(h, s)?
+    let v = View {}
+    let title = if s.title.is_empty() { "Bloodline" } else { s.title.clone() }
+    if Canvas.open(s.width, s.height, window_flags(s), s.screen, s.window_position, title, s.font_file, out, s.output_framerate) == 0 {
+        fail Problem { message: "could not open the display or output" }
+    }
+    if !headless { Canvas.cursor(if s.hide.contains("mouse") { 0 } else { 1 }) }
+    let last = Canvas.now()
+    let runtime = 0.0
+    let data: [i32; 4] = [0, 0, 0, 0]
+    while !v.quit {
+        let dt = 1.0 / s.output_framerate.to_f64()
+        if !headless {
+            let kind = Canvas.poll(mut data)
+            while kind != 0 {
+                handle(kind, data, mut v, mut r, mut s, h)
+                if v.quit { break }
+                kind = Canvas.poll(mut data)
+            }
+            if v.quit { break }
+            let now = Canvas.now()
+            dt = std.num.clamp(now - last, 0.0001, 0.25)
+            last = now
+        }
+        if still && s.stop_at_time == 0.0 {
+            seek(mut r, h, s, 1.0)
+        } else {
+            step(mut r, h, s, dt)
+        }
+        if !r.paused { runtime += dt }
+        let timed_out = s.stop_at_time > 0.0 && runtime + 0.0000001 >= s.stop_at_time
+        if !still || timed_out || s.stop_at_time == 0.0 {
+            render(r, h, mut v, s, dt)
+            if Canvas.present() == 0 {
+                let _ = Canvas.close()
+                fail Problem { message: "could not write frame" }
+            }
+            if still { break }
+        }
+        if timed_out { break }
+        if finished(r, s) {
+            if s.looping {
+                r = start(h, s)?
+                v.selected = .None
+            } else if s.stop_at_end || s.duration > 0.0 || s.stop_position < 1.0 || (headless && s.stop_at_time == 0.0) {
+                break
+            }
+        }
+        if !headless && dt < 0.004 { std.sys.Clock.sleep(std.time.millis(4)) }
+    }
+    if Canvas.close() == 0 { fail Problem { message: "could not finalize export" } }
+}
+
+priv fn output(path: str, text: str) needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    if path == "-" { std.sys.Stdio.write_out(text)? } else { std.sys.write_text(path, text)? }
+}
+
+priv fn run(args: Vec<str>) needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, Canvas, Math } fails { Problem, std.sys.IoError } {
+    let s = options(args)?
+    if s.help { output("-", usage())?; return }
+    if s.version { output("-", "Bloodline $VERSION\n")?; return }
+    if !s.save_config.is_empty() { return }
+    if !s.log_command.is_empty() { output("-", "${log_command(s)?}\n")?; return }
+    if s.survival { output("-", survival(s)?)?; return }
+    if s.start_position < 0.0 {
+        let t = Canvas.now() * 123.4567
+        s.start_position = (t - Math.floor(t)) * s.stop_position
+    }
+    let h = history(s)?
+    if !s.output_custom_log.is_empty() { output(s.output_custom_log, custom_log(h))?; return }
+    if h.changes.is_empty() { fail Problem { message: "no matching file changes" } }
+    if std.text.ascii_lower_str(s.output).ends_with(".svg") { output(s.output, animated_svg(h, s))?; return }
+    play(mut s, h)?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, Canvas, Math } {
+        std.sys.Process.ignore_sigpipe()
+        try {
+            run(std.os.args())?
+            0u8
+        } catch {
+            Problem { message } => { std.sys.Stdio.eprintln("bloodline: $message"); 1u8 },
+            std.sys.IoError { .. } => { std.sys.Stdio.eprintln("bloodline: I/O error"); 1u8 }
+        }
+    }
+}

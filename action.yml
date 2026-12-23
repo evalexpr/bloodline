@@ -1,0 +1,41 @@
+name: Bloodline replay
+description: Render a local Git checkout as an animated SVG with Bloodline on Ubuntu x86-64.
+inputs:
+  output:
+    description: SVG file to write
+    default: bloodline.svg
+  duration:
+    description: Length of the loop in seconds
+    default: "20"
+  title:
+    description: Title in the replay
+    default: ""
+outputs:
+  compiler:
+    description: Path to the pinned Blood executable on the runner
+    value: ${{ steps.build.outputs.compiler }}
+runs:
+  using: composite
+  steps:
+    - id: build
+      shell: bash
+      run: |
+        set -euo pipefail
+        sudo apt-get update -qq
+        sudo apt-get install -y clang pkg-config libsdl2-dev libcairo2-dev libfreetype6-dev libjpeg-dev
+        build_dir=$(mktemp -d "$RUNNER_TEMP/bloodline.XXXXXXXX")
+        cd "$build_dir"
+        curl -fsSL https://github.com/anomalyco/blood/releases/download/v0.0.19/blood-0.0.19-linux-x86_64.tar.gz -o blood.tar.gz
+        echo "1ed9c1a22f26a5de04901a0cd2ac4e5dc86fc74dc1151231d30cc01f88a1b9c8  blood.tar.gz" | sha256sum --check
+        tar xzf blood.tar.gz
+        make -C "$GITHUB_ACTION_PATH" BLOOD="$build_dir/blood" build
+        echo "compiler=$build_dir/blood" >> "$GITHUB_OUTPUT"
+    - shell: bash
+      env:
+        OUTPUT: ${{ inputs.output }}
+        DURATION: ${{ inputs.duration }}
+        TITLE: ${{ inputs.title || github.event.repository.name }}
+      run: |
+        set -euo pipefail
+        [[ "$OUTPUT" == *.svg ]] || { echo 'Expected an .svg output path' >&2; exit 1; }
+        "$GITHUB_ACTION_PATH/bloodline" --duration "$DURATION" --title "$TITLE" --output "$OUTPUT" "$GITHUB_WORKSPACE"

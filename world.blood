@@ -1,0 +1,1831 @@
+namespace bloodline
+
+// Replay world: the animated directory tree, files, users and action beams.
+// Behaviour follows Gource 0.56 (dirnode.cpp, file.cpp, user.cpp, action.cpp):
+// a path-compressed tree whose nodes spring towards their parents, ringed
+// file clusters, users that fly to the files they touch and beams that fire
+// while each action plays out. Physics runs at fixed 1/60 s sub-steps.
+//
+// Indices are stable: a dir, file or user keeps its slot for its whole life,
+// and a slot is only reused by the same path or name. Dead slots stay in the
+// vectors with `live == false` and `alpha == 0`. Dir 0 is always the root.
+
+priv const WORLD_FILE_DIAMETER: f64 = 8.0
+priv const WORLD_FILE_AREA: f64 = 50.26548245743669
+priv const WORLD_DIR_PADDING: f64 = 1.5
+priv const WORLD_GRAVITY: f64 = 10.0
+priv const WORLD_BEAM_DIST: f64 = 100.0
+priv const WORLD_ACTION_DIST: f64 = 50.0
+priv const WORLD_PERSONAL_SPACE: f64 = 100.0
+priv const WORLD_USER_IDLE: f64 = 3.0
+priv const WORLD_USER_EXPIRE: f64 = 10.0
+priv const WORLD_USER_NAME_TIME: f64 = 5.0
+priv const WORLD_DIR_NAME_TIME: f64 = 5.0
+priv const WORLD_FILE_SPEED: f64 = 5.0
+priv const WORLD_DIR_FADE_RATE: f64 = 2.0
+priv const WORLD_TICK: f64 = 0.016666666666666666
+priv const WORLD_MAX_STEPS: u64 = 8
+priv const WORLD_PI: f64 = 3.141592653589793
+priv const WORLD_TAU: f64 = 6.283185307179586
+priv const WORLD_GRID_MAX: u64 = 128
+priv const WORLD_BIG_SPAN: u64 = 64
+
+priv const WORLD_ADD_COLOUR: u32 = 0x00ff00
+priv const WORLD_MODIFY_COLOUR: u32 = 0xffb34c
+priv const WORLD_DELETE_COLOUR: u32 = 0xff0000
+
+/// An axis-aligned box in world units; `set` is false while it holds nothing.
+@derive(Copy)
+pub struct Extent {
+    pub lo_x: f64 = 0.0
+    pub lo_y: f64 = 0.0
+    pub hi_x: f64 = 0.0
+    pub hi_y: f64 = 0.0
+    pub set: bool = false
+}
+
+/// A directory node. `x`, `y` are absolute; the edge from the parent is a
+/// quadratic Bezier through the control point `cx`, `cy`.
+pub struct Dir {
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+    /// Path relative to the parent without the trailing slash ("src", "lib/core").
+    pub name: str = ""
+    pub alpha: f64 = 0.0
+    /// Seconds since a change at or below this dir.
+    pub age: f64 = 0.0
+    pub parent: u64 = 0
+    pub depth: u64 = 0
+    /// Full path with a trailing slash; the root starts as "".
+    pub path: str = ""
+    pub cx: f64 = 0.0
+    pub cy: f64 = 0.0
+    /// Radius of the dir and its subtree; Gource blooms at twice this.
+    pub radius: f64 = 1.5
+    /// Radius of the dir's own file cluster.
+    pub inner: f64 = 1.5
+    /// Edge and bloom colour: brightened when recently changed, tinted by its files.
+    pub colour: u32 = 0xffffff
+    /// Name alpha for the label drawn along the edge.
+    pub label: f64 = 0.0
+    pub live: bool = true
+    /// True while the dir or a descendant shows a file.
+    pub visible: bool = false
+    /// Files shown directly in this dir.
+    pub shown: u64 = 0
+    pub area: f64 = 0.0
+    pub kids: Vec<u64> = []
+    pub leaves: Vec<u64> = []
+    pub placed: bool = false
+    pub dirty: bool = true
+    pub ax: f64 = 0.0
+    pub ay: f64 = 0.0
+    pub ex: f64 = 0.0
+    pub ey: f64 = 0.0
+}
+
+/// A file. `x`, `y` are absolute; `rx`, `ry` are relative to its dir.
+pub struct Leaf {
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+    /// File name without its directory.
+    pub name: str = ""
+    pub alpha: f64 = 0.0
+    /// Seconds since the last action touched it.
+    pub age: f64 = 0.0
+    pub dir: u64 = 0
+    /// Full path without a leading slash.
+    pub path: str = ""
+    /// Directory part of `path` with a trailing slash ("" at the top).
+    pub folder: str = ""
+    pub ext: str = ""
+    /// Display colour, flashing from the action colour back to `base`.
+    pub colour: u32 = 0xffffff
+    /// Own colour: the custom log colour or the extension hash.
+    pub base: u32 = 0xffffff
+    pub custom: bool = false
+    /// Name alpha.
+    pub label: f64 = 0.0
+    pub size: f64 = 8.4
+    pub live: bool = true
+    /// Hidden until the first action reaches it.
+    pub shown: bool = false
+    pub rx: f64 = 0.0
+    pub ry: f64 = 0.0
+    pub dx: f64 = 0.0
+    pub dy: f64 = 0.0
+    pub ring: f64 = 0.0
+    pub elapsed: f64 = 0.0
+    pub last: f64 = 0.0
+    pub fade: f64 = 0.0
+    pub fading: bool = false
+    pub removing: bool = false
+    pub removed_at: i64 = 0
+    pub forced: bool = false
+    pub expired: bool = false
+    pub touch: u32 = 0xffffff
+    pub name_left: f64 = 0.0
+    pub refs: u64 = 0
+}
+
+/// One queued or running action of a user on a file.
+@derive(Copy)
+pub struct Work {
+    pub file: u64 = 0
+    pub action: Action = Action.Modify
+    pub stamp: i64 = 0
+    pub t: f64 = 0.0
+    pub progress: f64 = 0.0
+    pub rate: f64 = 0.5
+    pub colour: u32 = 0xffffff
+    pub custom: bool = false
+    pub taken: bool = false
+}
+
+/// A committer avatar.
+pub struct User {
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+    pub name: str = ""
+    pub alpha: f64 = 0.0
+    /// Seconds since the user last had work queued or running.
+    pub age: f64 = 0.0
+    pub colour: u32 = 0xffffff
+    /// Avatar size in world units (20 * user_scale).
+    pub size: f64 = 20.0
+    /// Name alpha (full alpha when highlighted).
+    pub label: f64 = 0.0
+    pub highlighted: bool = false
+    pub live: bool = true
+    pub ax: f64 = 0.0
+    pub ay: f64 = 0.0
+    pub elapsed: f64 = 0.0
+    pub last: f64 = 0.0
+    pub interval: f64 = 0.2
+    pub name_left: f64 = 5.0
+    pub queue: Vec<Work> = []
+    pub head: u64 = 0
+    /// Queued actions not yet started.
+    pub waiting: u64 = 0
+    pub active: Vec<Work> = []
+}
+
+/// A beam from a user to a file while an action plays; fades as it completes.
+@derive(Copy)
+pub struct Beam {
+    pub user: u64 = 0
+    pub file: u64 = 0
+    pub action: Action = Action.Modify
+    pub alpha: f64 = 0.0
+    pub colour: u32 = 0xffffff
+}
+
+/// The whole replay state. Start from `World {}`.
+pub struct World {
+    pub dirs: Vec<Dir> = []
+    pub files: Vec<Leaf> = []
+    pub users: Vec<User> = []
+    pub beams: Vec<Beam> = []
+    /// Simulation seconds advanced so far.
+    pub time: f64 = 0.0
+    /// Seconds every user has been idle (Gource auto-skip input).
+    pub idle: f64 = 0.0
+    /// Files in circulation (counted against max_files).
+    pub file_count: u64 = 0
+    /// Colour and layout hash seed; follows Settings.hash_seed until recolour.
+    pub seed: u64 = 31
+    pub seeded: bool = false
+    /// Bounds of visible dirs (overview camera).
+    pub dir_box: Extent = Extent {}
+    /// Bounds of live users.
+    pub user_box: Extent = Extent {}
+    /// Bounds of users with work (track camera).
+    pub active_box: Extent = Extent {}
+    pub dir_index: Map<str, u64> = Map.new()
+    pub file_index: Map<str, u64> = Map.new()
+    pub user_index: Map<str, u64> = Map.new()
+    pub order: Vec<u64> = []
+    pub expired: Vec<u64> = []
+    pub rng: u64 = 0x9e3779b97f4a7c15
+}
+
+// ---------------------------------------------------------------- public API
+
+/// Queue one change: creates the file, dirs and user as needed and gives the
+/// user an action that plays out in `advance`. A path ending in "/" deletes
+/// every file under that directory.
+pub fn apply_change(mut world: World, change: Change, s: Settings) needs { Math } {
+    world_ensure_root(mut world)
+    world_sync_seed(mut world, s)
+    let path = world_clean_path(change.path)
+    if path.is_empty() {
+        return
+    }
+    if path.byte(path.len() - 1) == '/' {
+        if !(change.action is .Delete) {
+            return
+        }
+        let found: Vec<u64> = []
+        world_find_dirs(world, 0, path, mut found)
+        let targets: Vec<u64> = []
+        for d in found {
+            world_gather_files(world, d, mut targets)
+        }
+        for f in targets {
+            world_queue_action(mut world, change, f, s)
+        }
+        return
+    }
+    let known = world.file_index.lookup(path)
+    let f: u64 = 0
+    if known is .Some(k) && world.files[k].live {
+        f = k
+    } else {
+        let .Some(k) = world_add_file(mut world, path, change, s) else {
+            return
+        }
+        f = k
+    }
+    world_queue_action(mut world, change, f, s)
+}
+
+/// Step the world by `dt` simulation seconds (already scaled by time_scale).
+/// `at_end` switches file_idle_time to file_idle_time_at_end when that is set.
+/// Large steps are clamped to 8/60 s and run as fixed 1/60 s sub-steps.
+pub fn advance(mut world: World, dt: f64, at_end: bool, s: Settings) needs { Math } {
+    world_ensure_root(mut world)
+    world_sync_seed(mut world, s)
+    let total = if dt > 0.0 { world_fmin(dt, WORLD_TICK * WORLD_MAX_STEPS.to_f64()) } else { 0.0 }
+    if total > 0.0 {
+        let n = (total / WORLD_TICK).to_u64()
+        if n.to_f64() * WORLD_TICK < total - 0.000000001 {
+            n += 1
+        }
+        if n < 1 {
+            n = 1
+        }
+        if n > WORLD_MAX_STEPS {
+            n = WORLD_MAX_STEPS
+        }
+        let h = total / n.to_f64()
+        for _ in 0..n {
+            world_step(mut world, h, at_end, s)
+        }
+    } else {
+        world_layout(mut world)
+    }
+    world_publish(mut world, s)
+}
+
+/// Re-hash file and user colours with a new seed (Gource's "S" key).
+/// Files with a custom log colour keep it.
+pub fn recolour(mut world: World, seed: u64) {
+    world.seed = seed
+    world.seeded = true
+    for f in mut world.files {
+        if !f.custom {
+            f.base = world_ext_colour(f.ext, seed)
+            f.colour = f.base
+        }
+    }
+    for u in mut world.users {
+        u.colour = world_user_colour(u.name, seed)
+    }
+}
+
+/// Colour of a file extension; files without one are white.
+priv fn world_ext_colour(ext: str, seed: u64) -> u32 {
+    if ext.is_empty() {
+        return 0xffffff
+    }
+    world_palette(world_text_hash(ext, seed))
+}
+
+/// Pastel avatar colour of a user name.
+priv fn world_user_colour(name: str, seed: u64) -> u32 {
+    let c = world_palette(world_text_hash(name, seed ^ 0x5bd1e995))
+    let r = (world_channel(c, 16) * 0.6 + 0.4) * 0.9
+    let g = (world_channel(c, 8) * 0.6 + 0.4) * 0.9
+    let b = (world_channel(c, 0) * 0.6 + 0.4) * 0.9
+    world_rgb(r, g, b)
+}
+
+/// Colour of the beam and touch flash for an action.
+priv fn world_action_colour(action: Action) -> u32 {
+    match action {
+        .Add => WORLD_ADD_COLOUR,
+        .Modify => WORLD_MODIFY_COLOUR,
+        .Delete => WORLD_DELETE_COLOUR,
+    }
+}
+
+// ----------------------------------------------------------------- numerics
+
+priv fn world_fmin(a: f64, b: f64) -> f64 {
+    if a < b { a } else { b }
+}
+
+priv fn world_fmax(a: f64, b: f64) -> f64 {
+    if a > b { a } else { b }
+}
+
+priv fn world_clamp01(a: f64) -> f64 {
+    world_fmax(0.0, world_fmin(1.0, a))
+}
+
+priv fn world_unit(x: f64, y: f64) -> (f64, f64) needs { Math } {
+    let l = Math.sqrt(x * x + y * y)
+    if l > 0.0 { (x / l, y / l) } else { (0.0, 0.0) }
+}
+
+priv fn world_approach(v: f64, target: f64, by: f64) -> f64 {
+    if v < target {
+        world_fmin(target, v + by)
+    } else {
+        world_fmax(target, v - by)
+    }
+}
+
+@overflow(wrap)
+priv fn world_text_hash(text: str, seed: u64) -> u64 {
+    let h: u64 = 0xcbf29ce484222325 ^ (seed * 0x9e3779b97f4a7c15)
+    for i in 0..text.len() {
+        h = (h ^ text.byte(i).to_u64()) * 0x100000001b3
+    }
+    h ^= h >> 30
+    h *= 0xbf58476d1ce4e5b9
+    h ^= h >> 27
+    h *= 0x94d049bb133111eb
+    h ^ (h >> 31)
+}
+
+@overflow(wrap)
+priv fn world_next_rand(mut w: World) -> u64 {
+    let x = w.rng
+    x ^= x >> 12
+    x ^= x << 25
+    x ^= x >> 27
+    w.rng = x
+    x * 0x2545f4914f6cdd1d
+}
+
+/// A random unit push used to separate exactly coincident bodies.
+priv fn world_nudge(mut w: World) -> (f64, f64) needs { Math } {
+    let r = world_next_rand(mut w)
+    let x = (r % 100).to_f64() - 50.0
+    let y = ((r >> 32) % 100).to_f64() - 50.0
+    let v = world_unit(x, y)
+    if v.0 == 0.0 && v.1 == 0.0 { (1.0, 0.0) } else { v }
+}
+
+/// A unit vector derived from a path, for where a new branch sprouts.
+priv fn world_path_vec(path: str, seed: u64) -> (f64, f64) needs { Math } {
+    let h = world_text_hash(path, seed ^ 0x27d4eb2f165667c5)
+    let a = (h % 100000).to_f64() / 100000.0 * WORLD_TAU
+    (Math.cos(a), Math.sin(a))
+}
+
+priv fn world_channel(c: u32, shift: u32) -> f64 {
+    ((c >> shift) & 0xff).to_f64() / 255.0
+}
+
+priv fn world_byte_of(v: f64) -> u32 {
+    let x = v * 255.0 + 0.5
+    if x <= 0.0 {
+        return 0
+    }
+    if x >= 255.0 {
+        return 255
+    }
+    x.to_u32()
+}
+
+priv fn world_rgb(r: f64, g: f64, b: f64) -> u32 {
+    (world_byte_of(r) << 16) | (world_byte_of(g) << 8) | world_byte_of(b)
+}
+
+priv fn world_mix(a: u32, b: u32, t: f64) -> u32 {
+    let u = 1.0 - t
+    world_rgb(world_channel(a, 16) * u + world_channel(b, 16) * t, world_channel(a, 8) * u + world_channel(b, 8) * t, world_channel(a, 0) * u + world_channel(b, 0) * t)
+}
+
+priv fn world_hsv(h: f64, s: f64, v: f64) -> u32 {
+    let hh = h * 6.0
+    let sector = hh.to_u64() % 6
+    let f = hh - hh.to_u64().to_f64()
+    let p = v * (1.0 - s)
+    let q = v * (1.0 - s * f)
+    let t = v * (1.0 - s * (1.0 - f))
+    match sector {
+        0 => world_rgb(v, t, p),
+        1 => world_rgb(q, v, p),
+        2 => world_rgb(p, v, t),
+        3 => world_rgb(p, q, v),
+        4 => world_rgb(t, p, v),
+        _ => world_rgb(v, p, q),
+    }
+}
+
+/// Bright, saturated colours spread round the hue wheel.
+priv fn world_palette(h: u64) -> u32 {
+    let hue = (h % 3600).to_f64() / 3600.0
+    let sat = 0.45 + ((h >> 16) % 40).to_f64() / 100.0
+    let val = 0.85 + ((h >> 40) % 15).to_f64() / 100.0
+    world_hsv(hue, sat, val)
+}
+
+// -------------------------------------------------------------------- paths
+
+priv fn world_clean_path(path: str) -> str {
+    let i: u64 = 0
+    while i < path.len() && path.byte(i) == '/' {
+        i += 1
+    }
+    let out: str = path[i..].clone()
+    out
+}
+
+/// Index just past the last '/', or 0.
+priv fn world_after_slash(text: str) -> u64 {
+    let i = text.len()
+    while i > 0 {
+        if text.byte(i - 1) == '/' {
+            return i
+        }
+        i -= 1
+    }
+    0
+}
+
+/// Longest shared directory prefix, ending at a '/' ("" when none).
+priv fn world_common_dir(a: str, b: str) -> str {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    let i: u64 = 0
+    let cut: u64 = 0
+    while i < n && a.byte(i) == b.byte(i) {
+        if a.byte(i) == '/' {
+            cut = i + 1
+        }
+        i += 1
+    }
+    let out: str = a[0..cut].clone()
+    out
+}
+
+priv fn world_extension(name: str, fallback: bool) -> str {
+    let i = name.len()
+    while i > 0 {
+        if name.byte(i - 1) == '.' {
+            if i < name.len() {
+                let out: str = name[i..].clone()
+                return out
+            }
+            break
+        }
+        i -= 1
+    }
+    if fallback { name.clone() } else { "" }
+}
+
+// --------------------------------------------------------------------- tree
+
+priv fn world_ensure_root(mut w: World) {
+    if w.dirs.is_empty() {
+        w.dirs.push(Dir { placed: true })
+        w.dir_index.insert("", 0)
+    }
+}
+
+priv fn world_sync_seed(mut w: World, s: Settings) {
+    if !w.seeded {
+        w.seed = s.hash_seed
+    }
+}
+
+priv fn world_drop_value(mut v: Vec<u64>, x: u64) {
+    let keep: Vec<u64> = []
+    for y in v {
+        if y != x {
+            keep.push(y)
+        }
+    }
+    v = keep
+}
+
+priv fn world_dir_empty(w: World, d: u64) -> bool {
+    w.dirs[d].shown == 0 && w.dirs[d].kids.is_empty()
+}
+
+/// Make the dir slot for `path` under `parent`, reusing that path's dead slot.
+priv fn world_new_dir(mut w: World, path: str, parent: u64) -> u64 {
+    let px = w.dirs[parent].x
+    let py = w.dirs[parent].y
+    let known = w.dir_index.lookup(path)
+    if known is .Some(k) && k != 0 && k < w.dirs.len() && !w.dirs[k].live {
+        let fade = w.dirs[k].alpha
+        w.dirs[k] = Dir { path: path.clone(), parent, alpha: fade, x: px, y: py, cx: px, cy: py }
+        return k
+    }
+    let k = w.dirs.len()
+    w.dirs.push(Dir { path: path.clone(), parent, x: px, y: py, cx: px, cy: py })
+    w.dir_index.insert(path.clone(), k)
+    k
+}
+
+/// Recompute a dir's label from its path relative to the parent.
+priv fn world_retoken(mut w: World, d: u64) {
+    let p = w.dirs[d].parent
+    let path = w.dirs[d].path.clone()
+    let end = if path.len() > 0 { path.len() - 1 } else { 0 }
+    let base: u64 = 0
+    if d != 0 && path.starts_with(w.dirs[p].path) && w.dirs[p].path.len() <= end {
+        base = w.dirs[p].path.len()
+    }
+    let name: str = path[base..end].clone()
+    w.dirs[d].name = name
+}
+
+/// Mark a dir (optionally) and all its ancestors as just changed.
+priv fn world_wake(mut w: World, d: u64, include_self: bool) {
+    if include_self {
+        w.dirs[d].age = 0.0
+    }
+    let i = d
+    let guard: u64 = 0
+    while i != 0 && guard <= w.dirs.len() {
+        i = w.dirs[i].parent
+        w.dirs[i].age = 0.0
+        guard += 1
+    }
+}
+
+/// Hang `c` under `p`, first moving any of p's children that lie inside c.
+priv fn world_adopt(mut w: World, p: u64, c: u64) {
+    let cpath = w.dirs[c].path.clone()
+    let keep: Vec<u64> = []
+    let moved: Vec<u64> = []
+    let n = w.dirs[p].kids.len()
+    for j in 0..n {
+        let k = w.dirs[p].kids[j]
+        if k != c {
+            if w.dirs[k].path.starts_with(cpath) {
+                moved.push(k)
+            } else {
+                keep.push(k)
+            }
+        }
+    }
+    w.dirs[p].kids = keep
+    for k in moved {
+        world_adopt(mut w, c, k)
+    }
+    w.dirs[p].kids.push(c)
+    w.dirs[c].parent = p
+    w.dirs[c].depth = w.dirs[p].depth + 1
+    world_retoken(mut w, c)
+    world_wake(mut w, p, false)
+}
+
+priv fn world_attach(mut w: World, d: u64, f: u64) {
+    w.dirs[d].leaves.push(f)
+    w.dirs[d].dirty = true
+    w.files[f].dir = d
+    w.files[f].x = w.dirs[d].x
+    w.files[f].y = w.dirs[d].y
+    world_wake(mut w, d, false)
+}
+
+/// The root holds nothing yet: let it take the first file's directory.
+priv fn world_repath_root(mut w: World, fdir: str) {
+    let old = w.dirs[0].path.clone()
+    w.dir_index.remove(old)
+    w.dirs[0].path = fdir.clone()
+    w.dir_index.insert(fdir.clone(), 0)
+    world_retoken(mut w, 0)
+}
+
+/// A file arrived outside the root: move the root's content to a new slot and
+/// make dir 0 their common parent.
+priv fn world_fork_root(mut w: World, fdir: str) {
+    let old = w.dirs[0].path.clone()
+    let common = world_common_dir(old, fdir)
+    let fade = w.dirs[0].alpha
+    let k = w.dirs.len()
+    let fresh = Dir { path: common.clone(), placed: true, alpha: fade, visible: true }
+    let moved = std.mem.replace(mut w.dirs[0], move fresh)
+    w.dirs.push(move moved)
+    w.dirs[k].parent = 0
+    w.dirs[k].placed = false
+    w.dirs[k].dirty = true
+    for d in 1..k {
+        if w.dirs[d].parent == 0 {
+            w.dirs[d].parent = k
+        }
+    }
+    let leaves = w.dirs[k].leaves.clone()
+    for f in leaves {
+        w.files[f].dir = k
+    }
+    w.dirs[0].kids.push(k)
+    w.dirs[k].depth = 1
+    w.dir_index.insert(common.clone(), 0)
+    w.dir_index.insert(old.clone(), k)
+    world_retoken(mut w, 0)
+    world_retoken(mut w, k)
+}
+
+/// Insert file `f` below `node` the way Gource's RDirNode::addFile does:
+/// nodes exist only for dirs holding files and for branch points.
+priv fn world_insert_leaf(mut w: World, node: u64, f: u64) -> bool {
+    let fdir = w.files[f].folder.clone()
+    if !fdir.starts_with(w.dirs[node].path) {
+        if node != 0 {
+            return false
+        }
+        world_fork_root(mut w, fdir)
+        return world_insert_leaf(mut w, 0, f)
+    }
+    if node == 0 && w.dirs[0].leaves.is_empty() && w.dirs[0].kids.is_empty() && fdir != w.dirs[0].path {
+        world_repath_root(mut w, fdir)
+    }
+    if fdir == w.dirs[node].path {
+        world_attach(mut w, node, f)
+        return true
+    }
+    let added = false
+    let n = w.dirs[node].kids.len()
+    for j in 0..n {
+        let k = w.dirs[node].kids[j]
+        if world_insert_leaf(mut w, k, f) {
+            added = true
+            break
+        }
+    }
+    if added && node != 0 {
+        return true
+    }
+    // A file here whose path prefixes the new dir was really a directory.
+    let m = w.dirs[node].leaves.len()
+    for j in 0..m {
+        let g = w.dirs[node].leaves[j]
+        let as_dir = "${w.files[g].path}/"
+        if fdir.starts_with(as_dir) {
+            world_force_remove(mut w, g)
+            break
+        }
+    }
+    if added {
+        return true
+    }
+    let c = world_new_dir(mut w, fdir, node)
+    world_attach(mut w, c, f)
+    world_adopt(mut w, node, c)
+    // Siblings that share a deeper directory get a branch node of their own.
+    let own = w.dirs[node].path.len()
+    let common: str = ""
+    let kids = w.dirs[node].kids.len()
+    for j in 0..kids {
+        let k = w.dirs[node].kids[j]
+        let cp = world_common_dir(w.dirs[k].path, fdir)
+        if cp.len() > own && cp != fdir {
+            common = cp
+            break
+        }
+    }
+    if common.len() > own {
+        let cn = world_new_dir(mut w, common, node)
+        world_adopt(mut w, node, cn)
+    }
+    true
+}
+
+/// Take file `f` out of the tree and reap dirs left empty.
+priv fn world_detach(mut w: World, f: u64) {
+    let d = w.files[f].dir
+    world_drop_value(mut w.dirs[d].leaves, f)
+    w.dirs[d].dirty = true
+    world_wake(mut w, d, false)
+    let i = d
+    while i != 0 && w.dirs[i].live && w.dirs[i].leaves.is_empty() && w.dirs[i].kids.is_empty() {
+        let p = w.dirs[i].parent
+        world_drop_value(mut w.dirs[p].kids, i)
+        w.dirs[i].live = false
+        w.dirs[i].visible = false
+        w.dirs[i].shown = 0
+        i = p
+    }
+}
+
+/// Does a dir at or below `q` exist (so a file at that path is really a dir)?
+priv fn world_has_dir(w: World, node: u64, q: str) -> bool {
+    if w.dirs[node].path.starts_with(q) {
+        return true
+    }
+    if !q.starts_with(w.dirs[node].path) {
+        return false
+    }
+    let n = w.dirs[node].kids.len()
+    for j in 0..n {
+        if world_has_dir(w, w.dirs[node].kids[j], q) {
+            return true
+        }
+    }
+    false
+}
+
+/// Dirs closest to the root whose path starts with `q`.
+priv fn world_find_dirs(w: World, node: u64, q: str, mut out: Vec<u64>) {
+    if w.dirs[node].path.starts_with(q) {
+        out.push(node)
+        return
+    }
+    if !q.starts_with(w.dirs[node].path) {
+        return
+    }
+    let n = w.dirs[node].kids.len()
+    for j in 0..n {
+        world_find_dirs(w, w.dirs[node].kids[j], q, mut out)
+    }
+}
+
+priv fn world_gather_files(w: World, d: u64, mut out: Vec<u64>) {
+    for f in w.dirs[d].leaves {
+        if w.files[f].live {
+            out.push(f)
+        }
+    }
+    let n = w.dirs[d].kids.len()
+    for j in 0..n {
+        world_gather_files(w, w.dirs[d].kids[j], mut out)
+    }
+}
+
+priv fn world_add_file(mut w: World, path: str, change: Change, s: Settings) -> Option<u64> {
+    if s.max_files > 0 && w.file_count >= s.max_files {
+        return .None
+    }
+    if world_has_dir(w, 0, "$path/") {
+        return .None
+    }
+    let cut = world_after_slash(path)
+    let folder: str = path[0..cut].clone()
+    let name: str = path[cut..].clone()
+    let ext = world_extension(name, s.file_extension_fallback)
+    let base = change.colour ?? world_ext_colour(ext, w.seed)
+    let leaf = Leaf { path: path.clone(), folder, name, ext, base, colour: base, custom: change.colour.is_some(), size: WORLD_FILE_DIAMETER * 1.05 }
+    let known = w.file_index.lookup(path)
+    let f: u64 = 0
+    if known is .Some(k) && k < w.files.len() && !w.files[k].live {
+        w.files[k] = leaf
+        f = k
+    } else {
+        f = w.files.len()
+        w.files.push(leaf)
+        w.file_index.insert(path.clone(), f)
+    }
+    w.file_count += 1
+    world_insert_leaf(mut w, 0, f)
+    .Some(f)
+}
+
+/// Delete an expired file: out of the tree, out of every user's queue.
+priv fn world_delete_file(mut w: World, f: u64) {
+    if !w.files[f].live {
+        return
+    }
+    world_detach(mut w, f)
+    if w.files[f].refs > 0 {
+        for u in 0..w.users.len() {
+            world_purge_actions(mut w, u, f)
+        }
+        w.files[f].refs = 0
+    }
+    w.files[f].live = false
+    w.files[f].shown = false
+    w.files[f].expired = false
+    w.files[f].alpha = 0.0
+    w.files[f].label = 0.0
+    if w.file_count > 0 {
+        w.file_count -= 1
+    }
+}
+
+priv fn world_purge_actions(mut w: World, u: u64, f: u64) {
+    let n = w.users[u].queue.len()
+    for i in w.users[u].head..n {
+        if !w.users[u].queue[i].taken && w.users[u].queue[i].file == f {
+            w.users[u].queue[i].taken = true
+            if w.users[u].waiting > 0 {
+                w.users[u].waiting -= 1
+            }
+        }
+    }
+    let keep: Vec<Work> = []
+    for a in w.users[u].active {
+        if a.file != f {
+            keep.push(a)
+        }
+    }
+    w.users[u].active = keep
+}
+
+// ------------------------------------------------------------------ actions
+
+priv fn world_find_user(mut w: World, name: str, s: Settings) -> u64 {
+    let x: f64 = 0.0
+    let y: f64 = 0.0
+    if w.dir_box.set {
+        x = (w.dir_box.lo_x + w.dir_box.hi_x) * 0.5
+        y = (w.dir_box.lo_y + w.dir_box.hi_y) * 0.5
+    }
+    let fresh = User {
+        name: name.clone(),
+        x,
+        y,
+        colour: world_user_colour(name, w.seed),
+        size: 20.0 * s.user_scale,
+        highlighted: s.highlight_users || s.highlight_user.contains(name),
+    }
+    let known = w.user_index.lookup(name)
+    if known is .Some(k) && k < w.users.len() {
+        if !w.users[k].live {
+            w.users[k] = fresh
+        }
+        return k
+    }
+    let k = w.users.len()
+    w.users.push(fresh)
+    w.user_index.insert(name.clone(), k)
+    k
+}
+
+priv fn world_queue_action(mut w: World, change: Change, f: u64, s: Settings) {
+    // A file that just finished fading out is about to be deleted: keep it,
+    // hidden, so this newer action can bring it back.
+    if w.files[f].expired && !w.files[f].forced && change.time >= w.files[f].removed_at {
+        w.files[f].expired = false
+        world_drop_value(mut w.expired, f)
+        w.files[f].fading = false
+        w.files[f].shown = false
+        w.files[f].elapsed = 0.0
+        w.dirs[w.files[f].dir].dirty = true
+    }
+    let u = world_find_user(mut w, change.user, s)
+    if w.users[u].waiting == 0 && w.users[u].active.is_empty() && w.users[u].name_left <= 0.0 {
+        w.users[u].name_left = WORLD_USER_NAME_TIME
+    }
+    let colour = change.colour ?? world_ext_colour(w.files[f].ext, w.seed)
+    w.users[u].queue.push(Work { file: f, action: change.action, stamp: change.time, t: w.time, colour, custom: change.colour.is_some() })
+    w.users[u].waiting += 1
+    w.files[f].refs += 1
+}
+
+priv fn world_force_remove(mut w: World, f: u64) {
+    if w.files[f].forced {
+        return
+    }
+    w.files[f].forced = true
+    world_fade_leaf(mut w, f, 0)
+}
+
+/// Start the one-second fade that ends in deletion.
+priv fn world_fade_leaf(mut w: World, f: u64, stamp: i64) {
+    if !w.files[f].live {
+        return
+    }
+    w.files[f].last = w.files[f].elapsed
+    w.files[f].fade = w.files[f].elapsed
+    w.files[f].fading = true
+    w.files[f].removing = true
+    w.files[f].removed_at = stamp
+}
+
+/// An action reached its file: reveal it, flash it and wake its dirs.
+priv fn world_touch_leaf(mut w: World, f: u64, stamp: i64, colour: u32, s: Settings) {
+    if !w.files[f].live {
+        return
+    }
+    if w.files[f].forced || (w.files[f].removing && stamp < w.files[f].removed_at) {
+        return
+    }
+    w.files[f].fading = false
+    w.files[f].removing = false
+    w.files[f].removed_at = 0
+    w.files[f].last = w.files[f].elapsed
+    w.files[f].touch = colour
+    if w.files[f].expired {
+        w.files[f].expired = false
+        world_drop_value(mut w.expired, f)
+    }
+    if w.files[f].name_left <= 0.0 {
+        w.files[f].name_left = if s.filename_time > 0.0 { s.filename_time } else { 4.0 }
+    }
+    let d = w.files[f].dir
+    if !w.files[f].shown {
+        w.files[f].shown = true
+        w.dirs[d].dirty = true
+    }
+    world_wake(mut w, d, true)
+}
+
+priv fn world_apply_act(mut w: World, a: Work, s: Settings) {
+    world_touch_leaf(mut w, a.file, a.stamp, world_action_colour(a.action), s)
+    if a.action is .Modify && w.files[a.file].live {
+        w.files[a.file].base = a.colour
+        w.files[a.file].custom = a.custom
+    }
+}
+
+priv fn world_take(mut w: World, u: u64, qi: u64, rate: f64) {
+    let a = w.users[u].queue[qi]
+    a.rate = rate
+    w.users[u].queue[qi].taken = true
+    w.users[u].active.push(a)
+    if w.users[u].waiting > 0 {
+        w.users[u].waiting -= 1
+    }
+}
+
+/// Start queued actions that are too old (max_file_lag) or within beam range.
+priv fn world_promote(mut w: World, u: u64, lag: f64, find: bool) {
+    let qi = w.users[u].head
+    let ux = w.users[u].x
+    let uy = w.users[u].y
+    while qi < w.users[u].queue.len() {
+        if w.users[u].queue[qi].taken {
+            qi += 1
+            continue
+        }
+        let a = w.users[u].queue[qi]
+        if lag >= 0.0 && a.t < w.time - lag {
+            world_take(mut w, u, qi, 2.0)
+            qi += 1
+            continue
+        }
+        if !find {
+            break
+        }
+        let dx = w.files[a.file].x - ux
+        let dy = w.files[a.file].y - uy
+        if dx * dx + dy * dy < WORLD_BEAM_DIST * WORLD_BEAM_DIST {
+            world_take(mut w, u, qi, a.rate)
+            break
+        }
+        qi += 1
+    }
+    let len = w.users[u].queue.len()
+    let head = w.users[u].head
+    while head < len && w.users[u].queue[head].taken {
+        head += 1
+    }
+    if head >= len {
+        w.users[u].queue.clear()
+        head = 0
+    } else if head > 512 && head * 2 > len {
+        let rest: Vec<Work> = []
+        for i in head..len {
+            if !w.users[u].queue[i].taken {
+                rest.push(w.users[u].queue[i])
+            }
+        }
+        w.users[u].queue = rest
+        head = 0
+    }
+    w.users[u].head = head
+}
+
+/// Play running actions; a finished delete starts its file's fade.
+priv fn world_run_actions(mut w: World, u: u64, h: f64, s: Settings) {
+    let pending = if w.users[u].waiting > 1 { w.users[u].waiting.to_f64() } else { 1.0 }
+    let n = w.users[u].active.len()
+    let finished: u64 = 0
+    for j in 0..n {
+        let a = w.users[u].active[j]
+        if a.progress >= 1.0 {
+            finished += 1
+            continue
+        }
+        if a.progress == 0.0 {
+            world_apply_act(mut w, a, s)
+        }
+        let rate = world_fmin(10.0, a.rate * pending)
+        let p = world_fmin(a.progress + rate * h, 1.0)
+        w.users[u].active[j].progress = p
+        if p >= 1.0 {
+            finished += 1
+            if a.action is .Delete {
+                world_fade_leaf(mut w, a.file, a.stamp)
+            }
+        }
+    }
+    if finished == 0 {
+        return
+    }
+    let keep: Vec<Work> = []
+    for j in 0..n {
+        let a = w.users[u].active[j]
+        if a.progress < 1.0 {
+            keep.push(a)
+        } else if w.files[a.file].refs > 0 {
+            w.files[a.file].refs -= 1
+        }
+    }
+    w.users[u].active = keep
+}
+
+// -------------------------------------------------------------------- users
+
+priv fn world_pull_to_file(mut w: World, ux: f64, uy: f64, f: u64) -> (f64, f64) needs { Math } {
+    let dx = w.files[f].x - ux
+    let dy = w.files[f].y - uy
+    let dist = Math.sqrt(dx * dx + dy * dy)
+    if dist < 0.001 {
+        return world_nudge(mut w)
+    }
+    if dist < WORLD_ACTION_DIST {
+        let k = (WORLD_ACTION_DIST - dist) / dist
+        return (0.0 - dx * k, 0.0 - dy * k)
+    }
+    if dist > WORLD_BEAM_DIST {
+        let k = (dist - WORLD_BEAM_DIST) / dist
+        return (dx * k, dy * k)
+    }
+    (0.0, 0.0)
+}
+
+/// Personal space between users and attraction to the files they work on.
+priv fn world_user_forces(mut w: World) needs { Math } {
+    let n = w.users.len()
+    for a in 0..n {
+        if !w.users[a].live {
+            continue
+        }
+        let ux = w.users[a].x
+        let uy = w.users[a].y
+        let waiting = w.users[a].waiting
+        let running = w.users[a].active.len()
+        let desired = if waiting + running == 0 {
+            WORLD_PERSONAL_SPACE
+        } else if waiting > 0 && running == 0 {
+            WORLD_PERSONAL_SPACE * 0.1
+        } else {
+            WORLD_PERSONAL_SPACE * 0.5
+        }
+        let fx: f64 = 0.0
+        let fy: f64 = 0.0
+        for b in 0..n {
+            if b == a || !w.users[b].live {
+                continue
+            }
+            let dx = w.users[b].x - ux
+            let dy = w.users[b].y - uy
+            if dx > desired || dx < 0.0 - desired || dy > desired || dy < 0.0 - desired {
+                continue
+            }
+            let dist = Math.sqrt(dx * dx + dy * dy)
+            if dist < 0.001 {
+                let r = world_nudge(mut w)
+                fx += r.0
+                fy += r.1
+            } else if dist < desired {
+                let k = (desired - dist) / dist
+                fx -= dx * k
+                fy -= dy * k
+            }
+        }
+        if waiting + running > 0 {
+            w.users[a].last = w.users[a].elapsed
+            if running > 0 {
+                let m = if running < 3 { running } else { 3 }
+                for j in 0..m {
+                    let f = w.users[a].active[j].file
+                    let p = world_pull_to_file(mut w, ux, uy, f)
+                    fx += p.0
+                    fy += p.1
+                }
+            } else {
+                let qi = w.users[a].head
+                while qi < w.users[a].queue.len() && w.users[a].queue[qi].taken {
+                    qi += 1
+                }
+                if qi < w.users[a].queue.len() {
+                    let f = w.users[a].queue[qi].file
+                    let p = world_pull_to_file(mut w, ux, uy, f)
+                    fx += p.0
+                    fy += p.1
+                }
+            }
+        }
+        w.users[a].ax += fx
+        w.users[a].ay += fy
+    }
+}
+
+priv fn world_user_logic(mut w: World, h: f64, s: Settings) needs { Math } {
+    let lag = s.max_file_lag
+    let speed = if s.max_user_speed > 0.0 { s.max_user_speed } else { 500.0 }
+    let friction = if s.user_friction > 0.0 { 1.0 / s.user_friction } else { 1.0 }
+    let keep = world_fmax(0.0, 1.0 - friction * h)
+    let busy = false
+    for u in 0..w.users.len() {
+        if !w.users[u].live {
+            continue
+        }
+        w.users[u].elapsed += h
+        if w.users[u].name_left > 0.0 {
+            w.users[u].name_left -= h
+        }
+        w.users[u].interval -= h
+        let find = w.users[u].waiting > 0 && w.users[u].interval <= 0.0
+        world_promote(mut w, u, lag, find)
+        if w.users[u].interval <= 0.0 {
+            let total = w.users[u].waiting + w.users[u].active.len()
+            w.users[u].interval = if total > 0 { 1.0 / total.to_f64() } else { 1.0 }
+        }
+        world_run_actions(mut w, u, h, s)
+        let ax = w.users[u].ax
+        let ay = w.users[u].ay
+        let m2 = ax * ax + ay * ay
+        if m2 > speed * speed {
+            let m = Math.sqrt(m2)
+            ax = ax / m * speed
+            ay = ay / m * speed
+        }
+        w.users[u].x += ax * h
+        w.users[u].y += ay * h
+        w.users[u].ax = ax * keep
+        w.users[u].ay = ay * keep
+        let idle = w.users[u].waiting == 0 && w.users[u].active.is_empty()
+        if !idle {
+            busy = true
+        } else if w.users[u].elapsed - w.users[u].last > WORLD_USER_EXPIRE {
+            w.users[u].live = false
+            w.users[u].alpha = 0.0
+            w.users[u].label = 0.0
+            w.users[u].queue.clear()
+            w.users[u].head = 0
+            w.users[u].active.clear()
+        }
+    }
+    if busy {
+        w.idle = 0.0
+    } else {
+        w.idle += h
+    }
+}
+
+// --------------------------------------------------------------------- dirs
+
+priv fn world_step(mut w: World, h: f64, at_end: bool, s: Settings) needs { Math } {
+    w.time += h
+    if !w.expired.is_empty() {
+        let gone = std.mem.take(mut w.expired)
+        for f in gone {
+            world_delete_file(mut w, f)
+        }
+    }
+    world_update_boxes(mut w)
+    world_user_forces(mut w)
+    world_user_logic(mut w, h, s)
+    world_layout(mut w)
+    world_place_dirs(mut w)
+    world_dir_forces(mut w)
+    world_dir_move(mut w, h, at_end, s)
+}
+
+/// Tree order, depths, file counts, radii and file rings.
+priv fn world_layout(mut w: World) needs { Math } {
+    w.order.clear()
+    w.order.push(0)
+    w.dirs[0].depth = 0
+    let k: u64 = 0
+    while k < w.order.len() && w.order.len() <= w.dirs.len() {
+        let d = w.order[k]
+        let n = w.dirs[d].kids.len()
+        for j in 0..n {
+            let c = w.dirs[d].kids[j]
+            w.dirs[c].depth = w.dirs[d].depth + 1
+            w.order.push(c)
+        }
+        k += 1
+    }
+    let i = w.order.len()
+    while i > 0 {
+        i -= 1
+        let d = w.order[i]
+        let shown: u64 = 0
+        for f in w.dirs[d].leaves {
+            if w.files[f].shown {
+                shown += 1
+            }
+        }
+        let own = shown.to_f64() * WORLD_FILE_AREA
+        let area = own
+        let vis = shown > 0
+        let n = w.dirs[d].kids.len()
+        for j in 0..n {
+            let c = w.dirs[d].kids[j]
+            area += w.dirs[c].area
+            if w.dirs[c].visible {
+                vis = true
+            }
+        }
+        w.dirs[d].shown = shown
+        w.dirs[d].area = area
+        w.dirs[d].radius = world_fmax(1.0, Math.sqrt(area)) * WORLD_DIR_PADDING
+        w.dirs[d].inner = world_fmax(1.0, Math.sqrt(own)) * WORLD_DIR_PADDING
+        w.dirs[d].visible = vis
+        if w.dirs[d].dirty {
+            world_rings(mut w, d)
+            w.dirs[d].dirty = false
+        }
+    }
+}
+
+/// Lay shown files on concentric rings: one centre file, then rings of
+/// about pi * diameter files, the last ring spread evenly.
+priv fn world_rings(mut w: World, d: u64) needs { Math } {
+    let max_files: u64 = 1
+    let diameter: u64 = 1
+    let file_no: u64 = 0
+    let dist: f64 = 0.0
+    let left = w.dirs[d].shown
+    let n = w.dirs[d].leaves.len()
+    for j in 0..n {
+        let f = w.dirs[d].leaves[j]
+        if !w.files[f].shown {
+            w.files[f].dx = 0.0
+            w.files[f].dy = 0.0
+            w.files[f].ring = 0.0
+            continue
+        }
+        let arc = 1.0 / max_files.to_f64()
+        let frac = arc * 0.5 + arc * file_no.to_f64()
+        w.files[f].dx = Math.sin(frac * WORLD_TAU)
+        w.files[f].dy = Math.cos(frac * WORLD_TAU)
+        w.files[f].ring = dist
+        if left > 0 {
+            left -= 1
+        }
+        file_no += 1
+        if file_no >= max_files {
+            diameter += 1
+            dist += WORLD_FILE_DIAMETER
+            max_files = (diameter.to_f64() * WORLD_PI).to_u64()
+            if max_files < 1 {
+                max_files = 1
+            }
+            if left < max_files {
+                max_files = left
+            }
+            file_no = 0
+        }
+    }
+}
+
+/// Sprout newly visible dirs just off their parent; hidden ones ride along.
+priv fn world_place_dirs(mut w: World) needs { Math } {
+    let n = w.order.len()
+    for i in 1..n {
+        let d = w.order[i]
+        let p = w.dirs[d].parent
+        let px = w.dirs[p].x
+        let py = w.dirs[p].y
+        if w.dirs[d].placed {
+            continue
+        }
+        if world_dir_empty(w, d) {
+            w.dirs[d].x = px
+            w.dirs[d].y = py
+            w.dirs[d].cx = px
+            w.dirs[d].cy = py
+            continue
+        }
+        let hv = world_path_vec(w.dirs[d].path, w.seed)
+        let x = px + hv.0
+        let y = py + hv.1
+        if p != 0 {
+            let pp = w.dirs[p].parent
+            let e = world_unit(px - w.dirs[pp].x, py - w.dirs[pp].y)
+            let o = world_unit(e.0 * 2.0 + hv.0, e.1 * 2.0 + hv.1)
+            x = px + o.0
+            y = py + o.1
+        }
+        w.dirs[d].x = x
+        w.dirs[d].y = y
+        w.dirs[d].cx = x - (px - x) * 0.5
+        w.dirs[d].cy = y - (py - y) * 0.5
+        w.dirs[d].ex = 0.0
+        w.dirs[d].ey = 0.0
+        w.dirs[d].placed = true
+    }
+}
+
+priv fn world_is_ancestor(w: World, a: u64, b: u64) -> bool {
+    // true when a is a strict ancestor of b
+    if w.dirs[a].depth >= w.dirs[b].depth {
+        return false
+    }
+    let i = b
+    while w.dirs[i].depth > w.dirs[a].depth && i != 0 {
+        i = w.dirs[i].parent
+    }
+    i == a
+}
+
+/// Push apart two overlapping dirs that are not on one branch line.
+priv fn world_overlap_force(mut w: World, a: u64, b: u64) -> (f64, f64) needs { Math } {
+    let dx = w.dirs[b].x - w.dirs[a].x
+    let dy = w.dirs[b].y - w.dirs[a].y
+    let sum = w.dirs[a].radius + w.dirs[b].radius
+    let d2 = dx * dx + dy * dy
+    if d2 >= sum * sum {
+        return (0.0, 0.0)
+    }
+    if w.dirs[a].parent == b || w.dirs[b].parent == a || world_is_ancestor(w, a, b) || world_is_ancestor(w, b, a) {
+        return (0.0, 0.0)
+    }
+    let dist = Math.sqrt(d2)
+    if dist < 0.00001 {
+        return world_nudge(mut w)
+    }
+    let k = (dist - sum) / dist
+    (dx * k, dy * k)
+}
+
+priv fn world_zeros(n: u64) -> Vec<u64> {
+    let v = Vec.with_capacity<u64>(n)
+    for _ in 0..n {
+        v.push(0)
+    }
+    v
+}
+
+priv fn world_cell_of(v: f64, lo: f64, cell: f64, n: u64) -> u64 {
+    let c = ((v - lo) / cell).to_u64()
+    if c >= n { n - 1 } else { c }
+}
+
+/// Placed, non-empty, non-root dirs in tree order: the bodies that move.
+priv fn world_dir_items(w: World) -> Vec<u64> {
+    let items: Vec<u64> = []
+    let n = w.order.len()
+    for i in 1..n {
+        let d = w.order[i]
+        if w.dirs[d].placed && !world_dir_empty(w, d) {
+            items.push(d)
+        }
+    }
+    items
+}
+
+/// Spring, branch, sibling and overlap forces for every placed dir.
+priv fn world_dir_forces(mut w: World) needs { Math } {
+    let items = world_dir_items(w)
+    if items.len() <= 48 {
+        world_dir_overlaps_brute(mut w, items)
+    } else {
+        world_dir_overlaps(mut w, items)
+    }
+    world_dir_springs(mut w, items)
+}
+
+/// Overlap forces by testing every pair (small trees and the grid's reference).
+priv fn world_dir_overlaps_brute(mut w: World, items: Vec<u64>) needs { Math } {
+    for d in items {
+        let fx: f64 = 0.0
+        let fy: f64 = 0.0
+        for b in items {
+            if b != d {
+                let o = world_overlap_force(mut w, d, b)
+                fx += o.0
+                fy += o.1
+            }
+        }
+        w.dirs[d].ax += fx
+        w.dirs[d].ay += fy
+    }
+}
+
+/// Overlap forces with candidates from a uniform grid; dirs spanning many
+/// cells are tested against everything instead.
+priv fn world_dir_overlaps(mut w: World, items: Vec<u64>) needs { Math } {
+    let count = items.len()
+    if count == 0 {
+        return
+    }
+    let lo_x: f64 = 0.0
+    let lo_y: f64 = 0.0
+    let hi_x: f64 = 0.0
+    let hi_y: f64 = 0.0
+    let roots: f64 = 0.0
+    for i in 0..count {
+        let d = items[i]
+        let r = w.dirs[d].radius
+        let x = w.dirs[d].x
+        let y = w.dirs[d].y
+        if i == 0 {
+            lo_x = x - r
+            lo_y = y - r
+            hi_x = x + r
+            hi_y = y + r
+        } else {
+            lo_x = world_fmin(lo_x, x - r)
+            lo_y = world_fmin(lo_y, y - r)
+            hi_x = world_fmax(hi_x, x + r)
+            hi_y = world_fmax(hi_y, y + r)
+        }
+        roots += Math.sqrt(r)
+    }
+    let mean = roots / count.to_f64()
+    let cell = world_fmax(mean * mean * 2.0, 1.0)
+    cell = world_fmax(cell, world_fmax(hi_x - lo_x, hi_y - lo_y) / WORLD_GRID_MAX.to_f64())
+    let gw = world_cell_of(hi_x, lo_x, cell, WORLD_GRID_MAX + 1) + 1
+    let gh = world_cell_of(hi_y, lo_y, cell, WORLD_GRID_MAX + 1) + 1
+    let cells = gw * gh
+    let starts = world_zeros(cells + 1)
+    let big: Vec<u64> = []
+    let wide: Vec<bool> = []
+    for d in items {
+        let r = w.dirs[d].radius
+        let x0 = world_cell_of(w.dirs[d].x - r, lo_x, cell, gw)
+        let x1 = world_cell_of(w.dirs[d].x + r, lo_x, cell, gw)
+        let y0 = world_cell_of(w.dirs[d].y - r, lo_y, cell, gh)
+        let y1 = world_cell_of(w.dirs[d].y + r, lo_y, cell, gh)
+        if (x1 - x0 + 1) * (y1 - y0 + 1) > WORLD_BIG_SPAN {
+            big.push(d)
+            wide.push(true)
+            continue
+        }
+        wide.push(false)
+        for cy in y0..=y1 {
+            for cx in x0..=x1 {
+                starts[cy * gw + cx + 1] += 1
+            }
+        }
+    }
+    for c in 1..=cells {
+        starts[c] += starts[c - 1]
+    }
+    let fill = starts.clone()
+    let slots = world_zeros(starts[cells])
+    for i in 0..count {
+        if wide[i] {
+            continue
+        }
+        let d = items[i]
+        let r = w.dirs[d].radius
+        let x0 = world_cell_of(w.dirs[d].x - r, lo_x, cell, gw)
+        let x1 = world_cell_of(w.dirs[d].x + r, lo_x, cell, gw)
+        let y0 = world_cell_of(w.dirs[d].y - r, lo_y, cell, gh)
+        let y1 = world_cell_of(w.dirs[d].y + r, lo_y, cell, gh)
+        for cy in y0..=y1 {
+            for cx in x0..=x1 {
+                let c = cy * gw + cx
+                slots[fill[c]] = d
+                fill[c] += 1
+            }
+        }
+    }
+    for i in 0..count {
+        let d = items[i]
+        let x = w.dirs[d].x
+        let y = w.dirs[d].y
+        let r = w.dirs[d].radius
+        let fx: f64 = 0.0
+        let fy: f64 = 0.0
+        if wide[i] {
+            for b in items {
+                if b != d {
+                    let o = world_overlap_force(mut w, d, b)
+                    fx += o.0
+                    fy += o.1
+                }
+            }
+        } else {
+            let x0 = world_cell_of(x - r, lo_x, cell, gw)
+            let x1 = world_cell_of(x + r, lo_x, cell, gw)
+            let y0 = world_cell_of(y - r, lo_y, cell, gh)
+            let y1 = world_cell_of(y + r, lo_y, cell, gh)
+            for cy in y0..=y1 {
+                for cx in x0..=x1 {
+                    let c = cy * gw + cx
+                    for e in starts[c]..starts[c + 1] {
+                        let b = slots[e]
+                        if b == d {
+                            continue
+                        }
+                        // count each pair once: in the cell holding the corner of their overlap
+                        let br = w.dirs[b].radius
+                        let ix = world_fmax(x - r, w.dirs[b].x - br)
+                        let iy = world_fmax(y - r, w.dirs[b].y - br)
+                        if world_cell_of(ix, lo_x, cell, gw) != cx || world_cell_of(iy, lo_y, cell, gh) != cy {
+                            continue
+                        }
+                        let o = world_overlap_force(mut w, d, b)
+                        fx += o.0
+                        fy += o.1
+                    }
+                }
+            }
+            for b in big {
+                let o = world_overlap_force(mut w, d, b)
+                fx += o.0
+                fy += o.1
+            }
+        }
+        w.dirs[d].ax += fx
+        w.dirs[d].ay += fy
+    }
+}
+
+/// Parent spring, branch continuation and sibling fan-out (Gource's applyForces).
+priv fn world_dir_springs(mut w: World, items: Vec<u64>) needs { Math } {
+    for d in items {
+        let x = w.dirs[d].x
+        let y = w.dirs[d].y
+        let r = w.dirs[d].radius
+        let fx: f64 = 0.0
+        let fy: f64 = 0.0
+        let p = w.dirs[d].parent
+        let px = w.dirs[p].x
+        let py = w.dirs[p].y
+        let pr = w.dirs[p].radius
+        // overlap with the parent always pushes out
+        let tx = px - x
+        let ty = py - y
+        let td = Math.sqrt(tx * tx + ty * ty)
+        if td < r + pr {
+            if td < 0.00001 {
+                let o = world_nudge(mut w)
+                fx += o.0
+                fy += o.1
+            } else {
+                let k = (td - r - pr) / td
+                fx += tx * k
+                fy += ty * k
+            }
+        }
+        // spring onto the edge of the parent's file cluster
+        let g = world_unit(tx, ty)
+        let gap = td - (r + w.dirs[p].inner)
+        fx += WORLD_GRAVITY * gap * g.0
+        fy += WORLD_GRAVITY * gap * g.1
+        // carry on along the parent's own branch direction
+        if p != 0 {
+            let pp = w.dirs[p].parent
+            let e = world_unit(px - w.dirs[pp].x, py - w.dirs[pp].y)
+            fx += px + (pr + r) * e.0 - x
+            fy += py + (pr + r) * e.1 - y
+        }
+        // fan out from visible siblings
+        let sx: f64 = 0.0
+        let sy: f64 = 0.0
+        let vis: u64 = 1
+        let m = w.dirs[p].kids.len()
+        for j in 0..m {
+            let sib = w.dirs[p].kids[j]
+            if sib == d || !w.dirs[sib].visible {
+                continue
+            }
+            vis += 1
+            let u = world_unit(w.dirs[sib].x - x, w.dirs[sib].y - y)
+            sx -= u.0
+            sy -= u.1
+        }
+        if vis > 1 {
+            let slice = pr * WORLD_PI / (vis + 1).to_f64()
+            fx += sx * slice
+            fy += sy * slice
+        }
+        w.dirs[d].ax += fx
+        w.dirs[d].ay += fy
+    }
+}
+
+/// Integrate dirs, edge control points, files and fades.
+priv fn world_dir_move(mut w: World, h: f64, at_end: bool, s: Settings) needs { Math } {
+    let idle_time = if at_end && s.file_idle_time_at_end > 0.0 { s.file_idle_time_at_end } else { s.file_idle_time }
+    let el = s.elasticity
+    let n = w.order.len()
+    for i in 0..n {
+        let d = w.order[i]
+        if d != 0 && w.dirs[d].placed {
+            let ax = w.dirs[d].ax
+            let ay = w.dirs[d].ay
+            w.dirs[d].x += ax * h
+            w.dirs[d].y += ay * h
+            if el > 0.0 {
+                // stable up to about 16 at 60 Hz; clamp the smoothing so huge values cannot explode
+                let m = world_fmin(h * el, 0.2)
+                let ex = w.dirs[d].ex * (1.0 - m) + (ax - w.dirs[d].ex) * m
+                let ey = w.dirs[d].ey * (1.0 - m) + (ay - w.dirs[d].ey) * m
+                // Gource adds the smoothed push without dt: a springy wobble per 1/60 s
+                w.dirs[d].x += ex * h / WORLD_TICK
+                w.dirs[d].y += ey * h / WORLD_TICK
+                w.dirs[d].ex = ex
+                w.dirs[d].ey = ey
+            }
+            if !(w.dirs[d].x == w.dirs[d].x) || !(w.dirs[d].y == w.dirs[d].y) {
+                // never let a numeric blow-up poison the tree: sprout again next step
+                w.dirs[d].placed = false
+                w.dirs[d].ex = 0.0
+                w.dirs[d].ey = 0.0
+                w.dirs[d].x = w.dirs[w.dirs[d].parent].x
+                w.dirs[d].y = w.dirs[w.dirs[d].parent].y
+            }
+            // the edge's control point trails half way along the edge
+            let p = w.dirs[d].parent
+            let x = w.dirs[d].x
+            let y = w.dirs[d].y
+            let hx = (w.dirs[p].x - x) * 0.5
+            let hy = (w.dirs[p].y - y) * 0.5
+            let qx = x + hx - w.dirs[d].cx
+            let qy = y + hy - w.dirs[d].cy
+            let q2 = qx * qx + qy * qy
+            let h2 = hx * hx + hy * hy
+            if q2 > h2 {
+                let ql = Math.sqrt(q2)
+                let k = (ql - Math.sqrt(h2)) / ql
+                w.dirs[d].cx += qx * k
+                w.dirs[d].cy += qy * k
+            }
+            let follow = world_fmin(1.0, h * 2.0)
+            w.dirs[d].cx += qx * follow
+            w.dirs[d].cy += qy * follow
+        }
+        w.dirs[d].ax = 0.0
+        w.dirs[d].ay = 0.0
+        let m = w.dirs[d].leaves.len()
+        for j in 0..m {
+            let f = w.dirs[d].leaves[j]
+            world_leaf_logic(mut w, f, d, h, idle_time)
+        }
+        w.dirs[d].age += h
+        let target = if w.dirs[d].visible { 1.0 } else { 0.0 }
+        w.dirs[d].alpha = world_approach(w.dirs[d].alpha, target, h * WORLD_DIR_FADE_RATE)
+    }
+    for d in mut w.dirs {
+        if !d.live && d.alpha > 0.0 {
+            d.alpha = world_fmax(0.0, d.alpha - h * WORLD_DIR_FADE_RATE)
+        }
+    }
+}
+
+priv fn world_leaf_logic(mut w: World, f: u64, d: u64, h: f64, idle_time: f64) {
+    w.files[f].elapsed += h
+    if w.files[f].shown && w.files[f].name_left > 0.0 {
+        w.files[f].name_left -= h
+    }
+    let tx = w.files[f].dx * w.files[f].ring - w.files[f].rx
+    let ty = w.files[f].dy * w.files[f].ring - w.files[f].ry
+    let mx = tx * WORLD_FILE_SPEED * h
+    let my = ty * WORLD_FILE_SPEED * h
+    if mx * mx + my * my > tx * tx + ty * ty {
+        mx = tx
+        my = ty
+    }
+    w.files[f].rx += mx
+    w.files[f].ry += my
+    let elapsed = w.files[f].elapsed
+    if !w.files[f].fading && idle_time > 0.0 && w.files[f].shown && elapsed - w.files[f].last > idle_time {
+        w.files[f].fading = true
+        w.files[f].fade = elapsed
+    }
+    if w.files[f].fading && !w.files[f].expired && elapsed - w.files[f].fade >= 1.0 {
+        w.files[f].expired = true
+        w.expired.push(f)
+    }
+    if !w.files[f].shown && !w.files[f].forced {
+        w.files[f].elapsed = 0.0
+    }
+    w.files[f].x = w.dirs[d].x + w.files[f].rx
+    w.files[f].y = w.dirs[d].y + w.files[f].ry
+}
+
+// ------------------------------------------------------------------ outputs
+
+priv fn world_grow(b: Extent, x: f64, y: f64, r: f64) -> Extent {
+    if !b.set {
+        return Extent { lo_x: x - r, lo_y: y - r, hi_x: x + r, hi_y: y + r, set: true }
+    }
+    Extent { lo_x: world_fmin(b.lo_x, x - r), lo_y: world_fmin(b.lo_y, y - r), hi_x: world_fmax(b.hi_x, x + r), hi_y: world_fmax(b.hi_y, y + r), set: true }
+}
+
+priv fn world_update_boxes(mut w: World) {
+    let db = Extent {}
+    for d in w.dirs {
+        if d.live && d.visible {
+            db = world_grow(db, d.x, d.y, d.radius)
+        }
+    }
+    let ub = Extent {}
+    let ab = Extent {}
+    for u in w.users {
+        if u.live {
+            ub = world_grow(ub, u.x, u.y, u.size * 0.5)
+            if u.waiting > 0 || !u.active.is_empty() {
+                ab = world_grow(ab, u.x, u.y, u.size * 0.5)
+            }
+        }
+    }
+    w.dir_box = db
+    w.user_box = ub
+    w.active_box = ab
+}
+
+/// Name alpha for a name shown for `total` seconds with `left` remaining.
+priv fn world_name_alpha(total: f64, left: f64) -> f64 {
+    if left <= 0.0 {
+        return 0.0
+    }
+    let done = total - left
+    if done < 1.0 {
+        return world_clamp01(done)
+    }
+    if done < total - 1.0 {
+        return 1.0
+    }
+    world_clamp01(total - done)
+}
+
+/// Fill the drawing fields: alphas, colours, labels, beams and bounds.
+priv fn world_publish(mut w: World, s: Settings) {
+    let name_time = if s.filename_time > 0.0 { s.filename_time } else { 4.0 }
+    for f in mut w.files {
+        if !f.live || !f.shown {
+            f.alpha = 0.0
+            f.label = 0.0
+            f.age = 0.0
+            f.colour = f.base
+            continue
+        }
+        let a = world_fmin(f.elapsed, 1.0)
+        if f.fading {
+            a = 1.0 - world_clamp01(f.elapsed - f.fade)
+        }
+        f.alpha = world_clamp01(a)
+        f.age = f.elapsed - f.last
+        f.colour = if f.age < 1.0 { world_mix(f.touch, f.base, world_clamp01(f.age)) } else { f.base }
+        f.label = world_name_alpha(name_time, f.name_left)
+    }
+    for u in mut w.users {
+        if !u.live {
+            u.alpha = 0.0
+            u.label = 0.0
+            continue
+        }
+        let a = world_fmin(u.elapsed, 1.0)
+        u.age = u.elapsed - u.last
+        if u.age > WORLD_USER_IDLE {
+            a = world_fmin(a, 1.0 - world_fmin(u.age - WORLD_USER_IDLE, 1.0))
+        }
+        u.alpha = world_clamp01(a)
+        u.label = if u.highlighted || s.highlight_users { u.alpha } else { world_fmin(u.alpha, world_name_alpha(WORLD_USER_NAME_TIME, u.name_left)) }
+    }
+    let n = w.order.len()
+    for i in 0..n {
+        let d = w.order[i]
+        let bright = world_fmax(0.6, 1.0 - world_fmin(1.0, w.dirs[d].age / 3.0))
+        let r = bright
+        let g = bright
+        let b = bright
+        let count: f64 = 1.0
+        let m = w.dirs[d].leaves.len()
+        for j in 0..m {
+            let f = w.dirs[d].leaves[j]
+            if w.files[f].shown {
+                let c = w.files[f].colour
+                r += world_channel(c, 16) * bright
+                g += world_channel(c, 8) * bright
+                b += world_channel(c, 0) * bright
+                count += 1.0
+            }
+        }
+        w.dirs[d].colour = world_rgb(r / count, g / count, b / count)
+        let label: f64 = 0.0
+        if d != 0 && w.dirs[d].visible && (s.dir_name_depth == 0 || w.dirs[d].depth <= s.dir_name_depth) {
+            label = if s.highlight_dirs { 1.0 } else { world_fmax(0.0, WORLD_DIR_NAME_TIME - w.dirs[d].age) / WORLD_DIR_NAME_TIME }
+        }
+        w.dirs[d].label = world_fmin(label, w.dirs[d].alpha)
+    }
+    for d in mut w.dirs {
+        if !d.live {
+            d.label = 0.0
+        }
+    }
+    w.beams.clear()
+    for u in 0..w.users.len() {
+        if !w.users[u].live {
+            continue
+        }
+        let m = w.users[u].active.len()
+        for j in 0..m {
+            let a = w.users[u].active[j]
+            if a.progress < 1.0 && w.files[a.file].live {
+                w.beams.push(Beam { user: u, file: a.file, action: a.action, alpha: 1.0 - a.progress, colour: world_action_colour(a.action) })
+            }
+        }
+    }
+    world_update_boxes(mut w)
+}

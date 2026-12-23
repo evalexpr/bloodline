@@ -81,17 +81,21 @@ priv fn numstat_entries(text: str) -> Vec<NumstatEntry> fails { Problem } {
     let stats: Vec<NumstatEntry> = []
     let i: u64 = 0
     while i < tokens.len() {
-        let fields = tokens[i].split("\t")
-        if fields.len() != 3 { fail Problem { message: "unexpected git numstat line '${tokens[i]}'" } }
-        let binary = fields[0] == "-"
-        let added = if binary { 0 } else { numstat_count(fields[0])? }
-        let lost = if binary { 0 } else { numstat_count(fields[1])? }
-        if fields[2].is_empty() {
+        let a = std.text.split_once(tokens[i], "\t") catch {
+            NotFound { .. } => fail Problem { message: "missing numstat deletion count" }
+        }
+        let b = std.text.split_once(a.after, "\t") catch {
+            NotFound { .. } => fail Problem { message: "missing numstat path" }
+        }
+        let binary = a.before == "-"
+        let added = if binary { 0 } else { numstat_count(a.before)? }
+        let lost = if binary { 0 } else { numstat_count(b.before)? }
+        if b.after.is_empty() {
             if i + 2 >= tokens.len() { fail Problem { message: "truncated git numstat rename" } }
             stats.push(NumstatEntry { old: tokens[i + 1].clone(), new: tokens[i + 2].clone(), added, lost, binary })
             i += 3
         } else {
-            stats.push(NumstatEntry { old: fields[2].clone(), new: fields[2].clone(), added, lost, binary })
+            stats.push(NumstatEntry { old: b.after.clone(), new: b.after.clone(), added, lost, binary })
             i += 1
         }
     }
@@ -139,7 +143,7 @@ priv fn apply_numstat(mut files: Vec<SurvivalFile>, stats: Vec<NumstatEntry>) {
 /// Marks the baseline files whose target path is not in the target tree.
 priv fn mark_deleted_files(mut files: Vec<SurvivalFile>, dir: str, target: str) needs { std.sys.Process } fails { Problem } {
     let tree: Set<str> = Set.new()
-    for path in nul_records(git_text(dir, ["ls-tree", "-r", "-z", "--name-only", target.clone()])?) { tree.insert(path.clone()) }
+    for path in nul_records(git_text(dir, ["ls-tree", "--full-tree", "-r", "-z", "--name-only", target.clone()])?) { tree.insert(path.clone()) }
     for f in mut files { f.deleted = !tree.contains(f.now) }
 }
 

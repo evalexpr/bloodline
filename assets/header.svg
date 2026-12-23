@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="302" viewBox="0 0 1280 302" role="img" aria-label="Bloodline — Git history in motion">
+<rect width="1280" height="302" fill="#101010"/>
+<g transform="translate(48 46.0) scale(1.64)">
+  <path fill="#ed2645" d="M60 13Q64 7 68 13L101 64A43 43 0 1 1 27 64Z"/>
+  <path d="M56 92V55M56 85C56 72 80 81 80 65" stroke="#101010" stroke-width="7" fill="none"/>
+  <g fill="#101010">
+    <circle cx="56" cy="52" r="8"/>
+    <circle cx="80" cy="63" r="8"/>
+    <circle cx="56" cy="93" r="8"/>
+  </g>
+</g>
+<g fill="#f6f5ef" transform="translate(284 223.0) scale(0.081818 -0.081818)"><path transform="translate(0)" d="M78 0V1760H555Q747 1760 834.5 1666.5Q922 1573 922 1358V1281Q922 1157 877.5 1080.0Q833 1003 742 979Q861 949 901.5 838.5Q942 728 942 569Q942 398 910.0 270.0Q878 142 794.0 71.0Q710 0 555 0ZM422 1097H494Q543 1097 557.0 1135.0Q571 1173 571 1226V1403Q571 1488 496 1488H422ZM457 310Q594 310 594 440V660Q594 735 571.5 778.5Q549 822 487 822H422V312Q444 310 457 310Z"/>
+<path transform="translate(993)" d="M78 0V1760H430V300H792V0Z"/>
+<path transform="translate(1820)" d="M498 -16Q287 -16 175.5 111.5Q64 239 64 480V1316Q64 1542 174.5 1659.0Q285 1776 498 1776Q711 1776 821.5 1659.0Q932 1542 932 1316V480Q932 239 820.5 111.5Q709 -16 498 -16ZM501 308Q581 308 581 463V1322Q581 1452 503 1452Q415 1452 415 1319V461Q415 379 435.0 343.5Q455 308 501 308Z"/>
+<path transform="translate(2829)" d="M498 -16Q287 -16 175.5 111.5Q64 239 64 480V1316Q64 1542 174.5 1659.0Q285 1776 498 1776Q711 1776 821.5 1659.0Q932 1542 932 1316V480Q932 239 820.5 111.5Q709 -16 498 -16ZM501 308Q581 308 581 463V1322Q581 1452 503 1452Q415 1452 415 1319V461Q415 379 435.0 343.5Q455 308 501 308Z"/>
+<path transform="translate(3838)" d="M78 0V1760H562Q752 1760 848.0 1654.5Q944 1549 944 1346V522Q944 272 856.5 136.0Q769 0 550 0ZM432 311H493Q590 311 590 405V1313Q590 1401 566.5 1426.5Q543 1452 471 1452H432Z"/>
+<path transform="translate(4861)" d="M78 0V1760H430V300H792V0Z"/>
+<path transform="translate(5688)" d="M62 0V1760H402V0Z"/>
+<path transform="translate(6165)" d="M78 0V1760H440L602 917V1760H942V0H598L422 880V0Z"/>
+<path transform="translate(7198)" d="M78 0V1760H782V1420H436V1077H768V746H436V343H805V0Z"/>
+</g><g transform="translate(987 151.0) scale(0.97667 1)"><path d="M0 0H300 M30 0C80 0 69 -56 118 -56H300 M80 0C130 0 119 56 168 56H300 M165 -56C215 -56 204 0 253 0" fill="none" stroke="#ed2645" stroke-width="6"/>
+<circle cx="10" cy="0" r="11" fill="#101010" stroke="#ed2645" stroke-width="6"/><circle cx="140" cy="-56" r="11" fill="#101010" stroke="#ed2645" stroke-width="6"/><circle cx="138" cy="0" r="11" fill="#101010" stroke="#ed2645" stroke-width="6"/><circle cx="202" cy="56" r="11" fill="#101010" stroke="#ed2645" stroke-width="6"/><circle cx="274" cy="0" r="11" fill="#101010" stroke="#ed2645" stroke-width="6"/><circle cx="268" cy="-56" r="11" fill="#101010" stroke="#ed2645" stroke-width="6"/></g>
+</svg>

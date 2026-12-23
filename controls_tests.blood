@@ -1,0 +1,147 @@
+namespace bloodline
+
+priv fn example_history() -> History {
+    History { changes: [
+        Change { time: 100, user: "Ada", action: .Add, path: "lib/main.c" },
+        Change { time: 150, user: "Lin", action: .Add, path: "lib/other.h" },
+        Change { time: 300, user: "Lin", action: .Delete, path: "lib/main.c" }
+    ] }
+}
+
+test "window options reach the native window flags and placement" {
+    provide { std.sys.MemFs() } {
+        let desktop = options(["--window-position", "20x35", "--frameless", "-400x300!", "--no-vsync", "--windowed"])?
+        assert desktop.window_position == "20x35" && window_flags(desktop) == 26
+        let full = options(["--fullscreen"])?
+        assert window_flags(full) == 1
+        let windowed = options(["--fullscreen", "--windowed"])?
+        assert window_flags(windowed) == 0
+        let dense = options(["--screen", "1", "--high-dpi"])?
+        assert window_flags(dense) == 4 && dense.screen == 1
+    }
+}
+
+test "playback controls pause, jump to the next entry and resume" {
+    provide { Canvas, Math } {
+        let h = example_history()
+        let s = Settings { realtime: true }
+        let r = Replay { first: 0, limit: 3, next: 0, clock: 100.0 }
+        let v = View {}
+        step(mut r, h, s, 0.1)
+        keypress(32, mut v, mut r, mut s, h)
+        keypress('n', mut v, mut r, mut s, h)
+        assert r.paused && r.next == 2 && r.clock == 150.0
+        keypress(32, mut v, mut r, mut s, h)
+        keypress('+', mut v, mut r, mut s, h)
+        step(mut r, h, s, 0.5)
+        assert r.clock == 151.0
+        keypress('-', mut v, mut r, mut s, h)
+        keypress('>', mut v, mut r, mut s, h)
+        assert r.speed == 1.0 && s.time_scale > 1.0
+        keypress('<', mut v, mut r, mut s, h)
+        assert s.time_scale == 1.0
+        keypress(9, mut v, mut r, mut s, h)
+        assert v.selected != Focus.None
+        keypress(27, mut v, mut r, mut s, h)
+        assert v.quit
+    }
+}
+
+test "visibility controls cycle labels and toggle tree, root, key and users" {
+    provide { Canvas, Math } {
+        let h = example_history()
+        let s = Settings {}
+        let r = Replay { first: 0, limit: 3, next: 0, clock: 100.0 }
+        let v = View {}
+        step(mut r, h, s, 0.1)
+        let old = r.world.files[0].colour
+        keypress('s', mut v, mut r, mut s, h)
+        assert r.world.files[0].colour != old
+        keypress('f', mut v, mut r, mut s, h)
+        assert s.file_extensions
+        keypress('f', mut v, mut r, mut s, h)
+        keypress('d', mut v, mut r, mut s, h)
+        keypress('u', mut v, mut r, mut s, h)
+        assert s.hide.contains("filenames") && s.hide.contains("dirnames") && s.hide.contains("usernames")
+        keypress('d', mut v, mut r, mut s, h)
+        keypress('u', mut v, mut r, mut s, h)
+        assert s.highlight_dirs && s.highlight_users
+        keypress('t', mut v, mut r, mut s, h)
+        keypress('r', mut v, mut r, mut s, h)
+        keypress('g', mut v, mut r, mut s, h)
+        assert s.hide.contains("tree") && s.hide.contains("root") && s.hide.contains("users")
+        keypress('c', mut v, mut r, mut s, h)
+        keypress('k', mut v, mut r, mut s, h)
+        assert v.splash > 0.0 && s.key
+    }
+}
+
+test "drag, rotate, change camera, zoom, scrub and disable input" {
+    provide { Canvas, Math } {
+        let h = example_history()
+        let s = Settings {}
+        let r = Replay { first: 0, limit: 3, next: 0, clock: 100.0 }
+        let v = View {}
+        handle(4, [30, 40, 1], mut v, mut r, mut s, h)
+        handle(3, [60, 80, 0], mut v, mut r, mut s, h)
+        assert v.pan_x == 30.0 && v.pan_y == 40.0
+        handle(4, [60, 80, 3], mut v, mut r, mut s, h)
+        handle(3, [160, 80, 0], mut v, mut r, mut s, h)
+        assert v.angle == 1.0
+        handle(4, [160, 80, 2], mut v, mut r, mut s, h)
+        assert s.camera_mode == "track"
+        keypress('v', mut v, mut r, mut s, h)
+        assert s.camera_mode == "overview"
+        keypress(1003, mut v, mut r, mut s, h)
+        assert v.zoom > 1.0
+        keypress(1004, mut v, mut r, mut s, h)
+        assert v.zoom == 1.0
+        handle(4, [1256, 700, 1], mut v, mut r, mut s, h)
+        assert progress(r) == 1.0
+        s.disable_input = provide { std.sys.MemFs() } { options(["--disable-input"])?.disable_input }
+        handle(2, [27, 0, 0], mut v, mut r, mut s, h)
+        assert !v.quit
+        handle(1, [0, 0, 0], mut v, mut r, mut s, h)
+        assert v.quit
+    }
+}
+
+test "auto rotation fits a tall tree unless disabled" {
+    provide { Math } {
+        let s = Settings {}
+        let r = Replay { first: 0, limit: 3, next: 0, clock: 100.0 }
+        let h = example_history()
+        step(mut r, h, s, 0.1)
+        for _ in 0..20 { advance(mut r.world, 0.05, false, s) }
+        r.world.files[0].y = 900.0
+        let a = View {}
+        let b = View {}
+        let rotated = camera(mut a, r.world, s, 0.1)
+        s.disable_auto_rotate = provide { std.sys.MemFs() } { options(["--disable-auto-rotate"])?.disable_auto_rotate }
+        let fixed = camera(mut b, r.world, s, 0.1)
+        assert rotated.b != 0.0 && fixed.b == 0.0
+    }
+}
+
+test "selected file gets its configured ring colour in the exported frame" {
+    provide { std.sys.Host, Canvas, Math } {
+        let dir = std.r#test.TempDir.with_prefix("bloodline_focus")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("focus.ppm")?
+        let h = example_history()
+        let s = options(["-480x300", "--selection-colour", "FA0102", "--hide", "users,usernames,filenames,date"])?
+        let r = Replay { first: 0, limit: 3, next: 0, clock: 100.0 }
+        seek(mut r, h, s, 0.0)
+        let v = View { selected: .File(0) }
+        assert Canvas.open(s.width, s.height, 0, 0, "", "", "", path, 25) == 1
+        render(r, h, mut v, s, 0.04)
+        assert Canvas.present() == 1
+        assert Canvas.close() == 1
+        let bytes = std.sys.Fs.read(path)?
+        let hits: u64 = 0
+        for i in 2..bytes.len() {
+            if bytes[i - 2] == 250 && bytes[i - 1] == 1 && bytes[i] == 2 { hits += 1 }
+        }
+        assert hits > 8
+    }
+}

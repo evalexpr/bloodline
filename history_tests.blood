@@ -1,0 +1,424 @@
+namespace bloodline
+
+// ----- helpers -----
+
+priv fn hist_rx_ok(pat: str, text: str) -> bool {
+    let r = try { hist_rx_compile(pat)? } catch { HistRxError { .. } => return false }
+    hist_rx_match(r, text)
+}
+
+priv fn hist_rx_bad(pat: str) -> bool {
+    try {
+        hist_rx_compile(pat)?
+        false
+    } catch {
+        HistRxError { .. } => true,
+    }
+}
+
+priv fn hist_utc_stamp(s: str) -> i64 {
+    let .Some(st) = hist_parse_stamp(s) else { return -1 }
+    hist_stamp_time(st, hist_utc_zone())
+}
+
+priv fn hist_zone_stamp(s: str, z: HistZone) -> i64 {
+    let .Some(st) = hist_parse_stamp(s) else { return -1 }
+    hist_stamp_time(st, z)
+}
+
+priv fn hist_parse_all(fm: HistFormat, text: str) -> Vec<HistCommit> {
+    let f = hist_no_filters()
+    hist_parse_commits(fm, text, mut f, hist_utc_zone())
+}
+
+priv fn hist_changes_of(fm: HistFormat, text: str, s: Settings) -> Vec<Change> {
+    let f = try { hist_compile_filters(s)? } catch { Problem { .. } => hist_no_filters() }
+    let span = try { hist_date_span(s, hist_utc_zone())? } catch { Problem { .. } => HistSpan {} }
+    let commits = hist_parse_commits(fm, text, mut f, hist_utc_zone())
+    hist_select_changes(move commits, mut f, s.no_time_travel, span)
+}
+
+priv fn hist_as_log(move changes: Vec<Change>) -> str {
+    custom_log(History { changes })
+}
+
+priv fn hist_detect_utc(text: str, given: str) -> str {
+    match hist_detect(text, given, hist_utc_zone()) {
+        .Some(.Git) => "git",
+        .Some(.GitRaw) => "gitraw",
+        .Some(.Hg) => "hg",
+        .Some(.Bzr) => "bzr",
+        .Some(.Svn) => "svn",
+        .Some(.Cvs2cl) => "cvs2cl",
+        .Some(.Custom) => "custom",
+        .None => "none",
+    }
+}
+
+priv fn hist_problem_of(s: Settings) -> str {
+    try {
+        log_command(s)?
+        ""
+    } catch {
+        Problem { message } => message,
+    }
+}
+
+// ----- regex -----
+
+test "regex literals, anchors and classes match like PCRE" {
+    assert hist_rx_ok("\\.png$", "/img/logo.png")
+    assert !hist_rx_ok("\\.png$", "/img/logo.png.txt")
+    assert hist_rx_ok("^/vendor/", "/vendor/lib.c")
+    assert !hist_rx_ok("^/vendor/", "/src/vendor/lib.c")
+    assert hist_rx_ok("node_modules", "/a/node_modules/b.js")
+    assert hist_rx_ok("^/src/[a-z]+\\.c$", "/src/main.c")
+    assert !hist_rx_ok("^/src/[a-z]+\\.c$", "/src/Main.c")
+    assert hist_rx_ok("[^a-z]", "abcX")
+    assert !hist_rx_ok("^[^a-z]+$", "abc")
+    assert hist_rx_ok("\\d{4}-\\d{2}", "on 2021-11 ok")
+    assert !hist_rx_ok("^\\d{3}$", "1234")
+    assert hist_rx_ok("^\\w+\\s\\w+$", "Jane Doe")
+    assert hist_rx_ok("[[:upper:]][[:digit:]]", "xA1")
+    assert hist_rx_ok("\\bcat\\b", "a cat sat")
+    assert !hist_rx_ok("\\bcat\\b", "concatenate")
+}
+
+test "regex alternation, groups, repetition and options" {
+    assert hist_rx_ok("\\.(png|jpe?g|gif)$", "/a.jpeg")
+    assert hist_rx_ok("\\.(png|jpe?g|gif)$", "/a.jpg")
+    assert !hist_rx_ok("\\.(png|jpe?g|gif)$", "/a.jp")
+    assert hist_rx_ok("^(ab){2,3}$", "ababab")
+    assert !hist_rx_ok("^(ab){2,3}$", "ab")
+    assert !hist_rx_ok("^(ab){2,3}$", "abababab")
+    assert hist_rx_ok("^a{2,}$", "aaaa")
+    assert hist_rx_ok("^(?:x|y)*z$", "xyxyz")
+    assert hist_rx_ok("^.*?end$", "the end")
+    assert hist_rx_ok("(?i)README", "/readme.md")
+    assert hist_rx_ok("(?i:abc)D", "ABCD")
+    assert !hist_rx_ok("(?i:abc)D", "ABCd")
+    assert hist_rx_ok("^(a*)*b$", "aaab")
+    assert !hist_rx_ok("^(a*)*b$", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaac")
+    assert hist_rx_ok("a{,", "xa{,")
+    assert hist_rx_ok("\\Q.*\\E", "a.*b")
+    assert !hist_rx_ok("x", "")
+}
+
+test "regex refuses what it cannot honour" {
+    assert hist_rx_bad("(")
+    assert hist_rx_bad("a)")
+    assert hist_rx_bad("[abc")
+    assert hist_rx_bad("*a")
+    assert hist_rx_bad("a**")
+    assert hist_rx_bad("(?=a)")
+    assert hist_rx_bad("(a)\\1")
+    assert hist_rx_bad("[z-a]")
+    assert !hist_rx_bad("a*?")
+    assert !hist_rx_bad("[]a]")
+}
+
+// ----- dates -----
+
+test "date parsing matches Gource datetime_tests in UTC" {
+    assert hist_utc_stamp("2021-11-01") == 1635724800
+    assert hist_utc_stamp("2021-11-01Z") == 1635724800
+    assert hist_utc_stamp("2021-11-01+0") == 1635724800
+    assert hist_utc_stamp("2021-11-01+13") == 1635678000
+    assert hist_utc_stamp("2021-11-01 +13") == 1635678000
+    assert hist_utc_stamp("2021-11-01+5:30") == 1635705000
+    assert hist_utc_stamp("2021-11-01 12:01Z") == 1635768060
+    assert hist_utc_stamp("2021-11-01 12:01+13") == 1635721260
+    assert hist_utc_stamp("2021-11-01 12:01 +13") == 1635721260
+    assert hist_utc_stamp("2021-11-01 12:01+5:30") == 1635748260
+    assert hist_utc_stamp("2021-11-01 12:01:59Z") == 1635768119
+    assert hist_utc_stamp("2021-11-01T12:01:59+13") == 1635721319
+    assert hist_utc_stamp("2021-11-01T12:01:59.123+5:30") == 1635748319
+    assert hist_utc_stamp("2021-11-01T12:01:59") == 1635768119
+    assert hist_utc_stamp("2021-11-01 12:01:59+0530") == 1635748319
+    assert hist_parse_stamp("2021-11-01 12").is_none()
+    assert hist_parse_stamp("2021-1-01").is_none()
+    assert hist_parse_stamp("yesterday").is_none()
+}
+
+test "date parsing uses the local zone like mktime (Pacific/Auckland)" {
+    let z = provide { std.sys.Host } { hist_zone_file("/usr/share/zoneinfo/Pacific/Auckland") ?? hist_utc_zone() }
+    assert z.times.len() > 0
+    assert hist_zone_stamp("2021-11-01", z) == 1635678000
+    assert hist_zone_stamp("2021-11-01Z", z) == 1635724800
+    assert hist_zone_stamp("2021-11-01 12:01", z) == 1635721260
+    assert hist_zone_stamp("2021-11-01 12:01:59", z) == 1635721319
+    assert hist_zone_stamp("2021-11-01T12:01:59.123", z) == 1635721319
+    assert hist_zone_stamp("2021-07-01", z) == 1625054400
+}
+
+test "POSIX TZ rules give DST offsets past the zone table" {
+    let r = HistRule {}
+    assert hist_posix_rule("GMT0BST,M3.5.0/1,M10.5.0", mut r)
+    let z = HistZone { rule: r, has_rule: true }
+    assert hist_zone_offset(z, hist_utc_stamp("2040-07-01")) == 3600
+    assert hist_zone_offset(z, hist_utc_stamp("2040-01-01")) == 0
+    let r2 = HistRule {}
+    assert hist_posix_rule("NZST-12NZDT,M9.5.0,M4.1.0/3", mut r2)
+    let nz = HistZone { rule: r2, has_rule: true }
+    assert hist_zone_offset(nz, hist_utc_stamp("2040-01-01")) == 46800
+    assert hist_zone_offset(nz, hist_utc_stamp("2040-07-01")) == 43200
+    let r3 = HistRule {}
+    assert hist_posix_rule("<+0530>-5:30", mut r3)
+    assert r3.std_off == 19800 && !r3.dst
+}
+
+// ----- custom logs -----
+
+test "custom log groups rows into commits and keeps colours" {
+    let text = "1277787455|bob|A|path/to/1.txt\n1277787457|bob|A|path/to/blah/1.txt|FF0000\n1277787457|bob|M|path/to/blah/2.txt|#00ff7f\n1277787457|amy||path/to/blah/3.txt\n1277787460||D|path/to/\n"
+    let cs = hist_parse_all(.Custom, text)
+    assert cs.len() == 4
+    assert cs[1].files.len() == 2
+    assert cs[1].files[0].colour == .Some(0xFF0000)
+    assert cs[1].files[1].colour == .Some(0x00FF7F)
+    assert cs[2].files[0].action == .Add
+    assert cs[3].user == "Unknown"
+    assert cs[3].files[0].path == "/path/to/"
+    assert hist_as_log(hist_changes_of(.Custom, text, Settings {})) == "1277787455|bob|A|/path/to/1.txt\n1277787457|bob|A|/path/to/blah/1.txt|FF0000\n1277787457|bob|M|/path/to/blah/2.txt|00FF7F\n1277787457|amy|A|/path/to/blah/3.txt\n1277787460|Unknown|D|/path/to/\n"
+}
+
+test "custom log accepts ISO times, a BOM and CRLF, and skips bad rows" {
+    let text = "\u{FEFF}2010-06-29 16:57:45|Árvíztűrő tükörfúrógép|A|Árvíztűrő/x.txt\r\nnot a row\n0|zero|M|z.txt\n-5|neg|M|n.txt\nabc|bad|A|b.txt\n1277787465|u|X|q.txt\n"
+    let cs = hist_parse_all(.Custom, text)
+    assert cs.len() == 3
+    assert cs[0].time == 1277830665
+    assert cs[0].user == "Árvíztűrő tükörfúrógép"
+    assert cs[0].files[0].path == "/Árvíztűrő/x.txt"
+    assert cs[1].time == 0 && cs[1].user == "zero"
+    assert cs[2].time == -5
+}
+
+// ----- git -----
+
+priv const HIST_GIT_LOG: str = "user:Alice Smith\n1600000000\n:000000 100644 0000000 e69de29 A\tREADME.md\n:000000 100644 0000000 e69de29 A\tsrc/main.c\n\nuser:Bob\n1600000100\nuser:Bob\n1600000200\n:100644 100644 e69de29 d00491f M\tsrc/main.c\n:000000 100644 0000000 e69de29 A\t\"docs/caf\\303\\251 \\\"x\\\".txt\"\n:100644 100755 e69de29 e69de29 T\tbin/run\n\nuser:Alice Smith\n1600000300\n:100644 000000 e69de29 0000000 D\tREADME.md\n"
+
+test "git log parses Gource's pretty format, merges and quoted paths" {
+    let cs = hist_parse_all(.Git, HIST_GIT_LOG)
+    assert cs.len() == 3
+    assert cs[0].user == "Alice Smith" && cs[0].time == 1600000000
+    assert cs[1].user == "Bob" && cs[1].time == 1600000200
+    assert cs[1].files.len() == 3
+    assert cs[1].files[1].path == "/docs/café \"x\".txt"
+    assert cs[1].files[2].action == .Modify
+    assert cs[2].files[0].action == .Delete
+    assert hist_detect_utc(HIST_GIT_LOG, "") == "git"
+    assert hist_detect_utc(HIST_GIT_LOG, "git") == "git"
+    assert hist_detect_utc(HIST_GIT_LOG, "hg") == "none"
+}
+
+test "git raw log parses the deprecated --pretty=raw format" {
+    let text = "commit 1111111111111111111111111111111111111111\ntree 2222222222222222222222222222222222222222\nauthor Jane Q <Doe> <jane@example.com> 1500000000 +0100\ncommitter Jim <jim@example.com> 1500000050 -0500\ngpgsig -----BEGIN SSH SIGNATURE-----\n U1NIU0lH\n -----END SSH SIGNATURE-----\n\n    first commit\n    \n    body\n\n:000000 100644 0000000... e69de29... A\tnew file.txt\n:100644 100644 e69de29... d00491f... M\tsrc/x.c\n:100644 100644 e69de29 d00491f R100\told\tnew\n\ncommit 3333333333333333333333333333333333333333\ntree 2222222222222222222222222222222222222222\nparent 1111111111111111111111111111111111111111\nparent 4444444444444444444444444444444444444444\nauthor Jim <jim@example.com> 1500000100 +0000\ncommitter Jim <jim@example.com> 1500000100 +0000\n\n    merge\n\ncommit 5555555555555555555555555555555555555555\ntree 2222222222222222222222222222222222222222\nauthor Kay <k@example.com> 1500000200 +0000\ncommitter Kay <k@example.com> 1500000200 +0000\n\n    quoted\n\n:000000 100644 0000000 e69de29 A\t\"caf\\303\\251.txt\"\n"
+    let cs = hist_parse_all(.GitRaw, text)
+    assert cs.len() == 3
+    assert cs[2].user == "Kay" && cs[2].files[0].path == "/café.txt"
+    assert cs[0].user == "Jane Q <Doe>"
+    assert cs[0].time == 1500000050
+    assert cs[0].files.len() == 2
+    assert cs[0].files[0].path == "/new file.txt"
+    assert cs[1].files.is_empty()
+    assert hist_detect_utc(text, "") == "gitraw"
+    assert hist_detect_utc(text, "git") == "gitraw"
+}
+
+// ----- hg, bzr, svn, cvs2cl -----
+
+test "hg log rows from gource.style" {
+    let text = "1300000000 -3600|Ann|A|a/one.py\n1300000000 -3600|Ann|M|a/two.py\n1300000500 0|Ben||b.txt\n1300000600 0|Ben|D|a/one.py\n"
+    let cs = hist_parse_all(.Hg, text)
+    assert cs.len() == 3
+    assert cs[0].files.len() == 2 && cs[0].files[1].action == .Modify
+    assert cs[1].files[0].action == .Add
+    assert hist_detect_utc(text, "") == "hg"
+}
+
+test "bzr short verbose log uses the local date at midnight" {
+    let text = "    2 Joe Bloggs\t2009-08-21 [merge]\n      second\n      A  new.txt\n      M  old.txt\n      A  dir/\n\n    1 Joe Bloggs\t2009-08-20 {revid-1}\n      first\n      A  old.txt\n"
+    let cs = hist_parse_all(.Bzr, text)
+    assert cs.len() == 2
+    assert cs[0].user == "Joe Bloggs"
+    assert cs[0].time == 1250812800
+    assert cs[0].files.len() == 2
+    assert cs[1].time == 1250726400
+    assert hist_detect_utc(text, "") == "bzr"
+}
+
+priv const HIST_SVN_LOG: str = "<?xml version=\"1.0\"?>\n<log>\n<logentry revision=\"1\">\n<author>bob</author>\n<date>2010-01-20T08:35:18.022581Z</date>\n<paths>\n<path kind=\"\" action=\"A\">/blah/blah/filea.sh</path>\n<path kind=\"file\" action=\"A\">/blah/R&amp;D.txt</path>\n<path kind=\"dir\" action=\"A\">/blah/new</path>\n</paths>\n<msg>x</msg>\n</logentry>\n<logentry\n   revision=\"2\">\n<author></author>\n<date>2010-01-20T08:40:18.022581Z</date>\n<paths>\n<path\n   kind=\"dir\"\n   action=\"D\">/blah</path>\n</paths>\n</logentry>\n<logentry revision=\"3\">\n<date>2010-01-20T09:00:00.000000Z</date>\n</logentry>\n</log>\n"
+
+test "svn xml log: dates in UTC, dir deletes, entities" {
+    let cs = hist_parse_all(.Svn, HIST_SVN_LOG)
+    assert cs.len() == 3
+    assert cs[0].time == 1263976518
+    assert cs[0].files.len() == 2
+    assert cs[0].files[1].path == "/blah/R&D.txt"
+    assert cs[1].user == "Unknown"
+    assert cs[1].files[0].path == "/blah/" && cs[1].files[0].action == .Delete
+    assert cs[2].files.is_empty()
+    assert hist_detect_utc(HIST_SVN_LOG, "") == "svn"
+}
+
+test "cvs2cl xml log" {
+    let text = "<?xml version=\"1.0\" encoding=\"ISO-8859-1\"?>\n<changelog xmlns=\"http://www.red-bean.com/xmlns/cvs2cl/\">\n<entry>\n<date>2005-07-11</date>\n<isoDate>2005-07-11T09:42:10Z</isoDate>\n<author>kim</author>\n<file>\n<name>src/a.c</name>\n<cvsstate>Exp</cvsstate>\n<revision>1.2</revision>\n</file>\n<file>\n<name>src/b.c</name>\n<cvsstate>dead</cvsstate>\n</file>\n<msg>fix</msg>\n</entry>\n</changelog>\n"
+    let cs = hist_parse_all(.Cvs2cl, text)
+    assert cs.len() == 1
+    assert cs[0].time == 1121074930
+    assert cs[0].user == "kim"
+    assert cs[0].files.len() == 2
+    assert cs[0].files[1].action == .Delete
+    assert hist_detect_utc(text, "") == "cvs2cl"
+}
+
+// ----- filters, dates, no-time-travel, captions -----
+
+test "repeatable file and user filters follow Gource's hide-any, show-all rule" {
+    let hide = Settings { file_filter: ["\\.md$", "^bin/"] }
+    assert hist_as_log(hist_changes_of(.Git, HIST_GIT_LOG, hide)) == "1600000000|Alice Smith|A|/src/main.c\n1600000200|Bob|M|/src/main.c\n1600000200|Bob|A|/docs/café \"x\".txt\n"
+    let show = Settings { file_show_filter: ["^src/", "main"] }
+    assert hist_as_log(hist_changes_of(.Git, HIST_GIT_LOG, show)) == "1600000000|Alice Smith|A|/src/main.c\n1600000200|Bob|M|/src/main.c\n"
+    let users = Settings { user_filter: ["^Bob$"] }
+    assert hist_changes_of(.Git, HIST_GIT_LOG, users).len() == 3
+    let only = Settings { user_show_filter: ["Bob", "^B"] }
+    assert hist_changes_of(.Git, HIST_GIT_LOG, only).len() == 3
+    let bad = try {
+        hist_compile_filters(Settings { user_filter: ["(oops"] })?
+        ""
+    } catch {
+        Problem { message } => message,
+    }
+    assert bad.starts_with("invalid user-filter regular expression '(oops'")
+}
+
+test "start and stop dates keep the window Gource plays" {
+    let s = Settings { start_date: "2020-09-13 12:28:00Z", stop_date: "2020-09-13 12:30:00Z" }
+    let cs = hist_changes_of(.Git, HIST_GIT_LOG, s)
+    assert cs.len() == 3
+    assert cs[0].time == 1600000200
+    let span = try { hist_date_span(Settings { stop_date: "2020-09-13 12:30" }, hist_utc_zone())? } catch { Problem { .. } => HistSpan {} }
+    assert span.stop == 1600000200 && span.stop_day == "2020-09-14"
+    let bad = try {
+        hist_date_span(Settings { start_date: "13/09/2020" }, hist_utc_zone())?
+        ""
+    } catch {
+        Problem { message } => message,
+    }
+    assert bad == "invalid start-date value '13/09/2020'"
+}
+
+test "no-time-travel holds time at the latest commit" {
+    let text = "100|a|A|x\n300|b|A|y\n200|c|M|x\n400|d|M|y\n"
+    let plain = hist_changes_of(.Custom, text, Settings {})
+    assert plain[2].time == 200
+    let held = hist_changes_of(.Custom, text, Settings { no_time_travel: true })
+    assert held[2].time == 300 && held[3].time == 400
+}
+
+test "captions drop rows before the first commit or out of order" {
+    let text = "100|too early\n\u{FEFF}2010-06-29 16:57:45|Árvíztűrő adds a file\n  1277830700|second | with bar  \r\n1277830600|out of order\nbad\n1277830800|\n1277830900|last\n"
+    let caps = hist_captions_of(text, hist_utc_zone(), 1277787455)
+    assert caps.len() == 3
+    assert caps[0].time == 1277830665 && caps[0].text == "Árvíztűrő adds a file"
+    assert caps[1].text == "second | with bar"
+    assert caps[2].time == 1277830900
+}
+
+// ----- log command -----
+
+test "log commands match Gource's, adding the settings they depend on" {
+    assert (log_command(Settings { log_command: "git" }) ?? "") == "git log --reverse --raw --encoding=UTF-8 --no-renames --no-show-signature --pretty=format:user:%aN%n%ct"
+    assert (log_command(Settings { log_command: "git", author_time: true, git_branch: "release/1.x", start_date: "2012-06-30" }) ?? "") == "git log --reverse --raw --encoding=UTF-8 --no-renames --no-show-signature --pretty=format:user:%aN%n%at --since '2012-06-30 00:00:00' release/1.x"
+    assert (log_command(Settings { log_command: "svn" }) ?? "") == "svn log -r 1:HEAD --xml --verbose --quiet"
+    assert (log_command(Settings { log_command: "svn", start_date: "2012-06-30", stop_date: "2012-07-01 10:00" }) ?? "") == "svn log -r {2012-06-30}:{2012-07-02} --xml --verbose --quiet"
+    assert (log_command(Settings { log_command: "bzr" }) ?? "") == "bzr log --verbose -r 1..-1 --short -n0 --forward"
+    assert (log_command(Settings { log_command: "cvs2cl" }) ?? "") == "cvs2cl --chrono --stdout --xml -g-q"
+    assert (log_command(Settings { log_command: "hg" }) ?? "").starts_with("hg log  -r 0:tip --template \"{file_adds % '{date|hgdate}|{author|person}|A|{file}\\n'}")
+    assert hist_problem_of(Settings { log_command: "darcs" }) == "unknown log command 'darcs' (git,svn,hg,bzr,cvs2cl)"
+    assert hist_problem_of(Settings { log_command: "git", git_branch: "-x" }) == "invalid git-branch value '-x'"
+}
+
+// ----- end to end -----
+
+priv fn hist_git_in(dir: str, path_env: str, args: Vec<str>, date: str, who: str) -> bool needs { std.sys.Process } {
+    let c = std.sys.command("git")
+    c.args = args.clone()
+    c.cwd = dir.clone()
+    c.env = .Some(["PATH=$path_env", "HOME=$dir", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_AUTHOR_NAME=$who", "GIT_AUTHOR_EMAIL=x@example.com", "GIT_COMMITTER_NAME=$who", "GIT_COMMITTER_EMAIL=x@example.com", "GIT_AUTHOR_DATE=$date", "GIT_COMMITTER_DATE=$date", "TZ=UTC"])
+    let out = try { std.sys.Process.run_status(c)? } catch { std.sys.IoError { .. } => return false }
+    out.status is .Code(code) && code == 0
+}
+
+priv fn hist_commit_all(dir: str, path_env: str, date: str, who: str) -> bool needs { std.sys.Process } {
+    hist_git_in(dir, path_env, ["add", "-A"], date, who) && hist_git_in(dir, path_env, ["-c", "commit.gpgsign=false", "commit", "-q", "-m", "change"], date, who)
+}
+
+priv fn hist_history_log(s: Settings) -> str needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Env } {
+    try {
+        custom_log(history(s)?)
+    } catch {
+        Problem { message } => "error: $message",
+    }
+}
+
+test "real git repository: directory discovery, branches, author time, filters" {
+    provide { std.sys.Host } {
+        let ok = try {
+            let t = std.r#test.TempDir.with_prefix("bloodline-history")?
+            defer std.r#test.TempDir.close_quiet(move t)
+            let dir = t.path()
+            let path_env = std.sys.Env.var("PATH") ?? "/usr/bin:/bin"
+            assert hist_git_in(dir, path_env, ["init", "-q", "-b", "main", "."], "", "x")
+            std.sys.Fs.make_dir_all(hist_join_path(dir, "src/deep"))?
+            std.sys.write_text(hist_join_path(dir, "README.md"), "hi\n")?
+            std.sys.write_text(hist_join_path(dir, "src/main.c"), "int main;\n")?
+            assert hist_commit_all(dir, path_env, "1600000000 +0000", "Alice")
+            std.sys.write_text(hist_join_path(dir, "src/main.c"), "int main(void);\n")?
+            std.sys.write_text(hist_join_path(dir, "src/deep/café.txt"), "x\n")?
+            assert hist_commit_all(dir, path_env, "1600000100 +0000", "Bob")
+            std.sys.Fs.remove(hist_join_path(dir, "README.md"))?
+            assert hist_commit_all(dir, path_env, "1600000200 +0000", "Alice")
+            assert hist_git_in(dir, path_env, ["checkout", "-q", "-b", "feature"], "", "x")
+            std.sys.write_text(hist_join_path(dir, "feature.txt"), "f\n")?
+            assert hist_commit_all(dir, path_env, "1600000300 +0000", "Carol")
+            assert hist_git_in(dir, path_env, ["checkout", "-q", "main"], "", "x")
+
+            let main_log = "1600000000|Alice|A|/README.md\n1600000000|Alice|A|/src/main.c\n1600000100|Bob|A|/src/deep/café.txt\n1600000100|Bob|M|/src/main.c\n1600000200|Alice|D|/README.md\n"
+            assert hist_history_log(Settings { path: dir.clone() }) == main_log
+            assert hist_history_log(Settings { path: hist_join_path(dir, "src/deep") }) == main_log
+            assert hist_history_log(Settings { path: dir.clone(), log_format: "git", git_branch: "feature" }) == "${main_log}1600000300|Carol|A|/feature.txt\n"
+            assert hist_history_log(Settings { path: dir.clone(), file_filter: ["\\.md$"], user_show_filter: ["^Bob$"] }) == "1600000100|Bob|A|/src/deep/café.txt\n1600000100|Bob|M|/src/main.c\n"
+            assert hist_history_log(Settings { path: dir.clone(), start_date: "2020-09-13 12:28:00Z", stop_date: "2020-09-13 12:29:00Z" }) == "1600000100|Bob|A|/src/deep/café.txt\n1600000100|Bob|M|/src/main.c\n"
+            assert hist_history_log(Settings { path: dir.clone(), start_date: "2030-01-01" }) == "error: failed to generate log file for the specified time period"
+            assert hist_history_log(Settings { path: hist_join_path(dir, "src"), log_format: "git" }) == "error: failed to generate log file"
+
+            std.sys.write_text(hist_join_path(dir, "late.txt"), "l\n")?
+            assert hist_git_in(dir, path_env, ["add", "-A"], "", "x")
+            let c = std.sys.command("git")
+            c.args = ["-c", "commit.gpgsign=false", "commit", "-q", "-m", "late"]
+            c.cwd = dir.clone()
+            c.env = .Some(["PATH=$path_env", "HOME=$dir", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_AUTHOR_NAME=Dee", "GIT_AUTHOR_EMAIL=d@example.com", "GIT_COMMITTER_NAME=Dee", "GIT_COMMITTER_EMAIL=d@example.com", "GIT_AUTHOR_DATE=1500000000 +0000", "GIT_COMMITTER_DATE=1600000400 +0000"])
+            let late = std.sys.Process.run_status(c)?
+            assert late.status is .Code(code) && code == 0
+            assert hist_history_log(Settings { path: dir.clone() }).ends_with("1600000400|Dee|A|/late.txt\n")
+            assert hist_history_log(Settings { path: dir.clone(), author_time: true }).ends_with("1600000200|Alice|D|/README.md\n1500000000|Dee|A|/late.txt\n")
+            assert hist_history_log(Settings { path: dir.clone(), author_time: true, no_time_travel: true }).ends_with("1600000200|Dee|A|/late.txt\n")
+
+            let logfile = hist_join_path(dir, "custom.log")
+            std.sys.write_text(logfile, "1600000000|Zed|A|z.txt|00FF00\n")?
+            let caps = hist_join_path(dir, "captions.txt")
+            std.sys.write_text(caps, "1599999999|before\n1600000000|hello\n")?
+            let h = try { history(Settings { path: logfile, caption_file: caps })? } catch { Problem { .. } => History {} }
+            assert custom_log(h) == "1600000000|Zed|A|/z.txt|00FF00\n"
+            assert h.captions.len() == 1 && h.captions[0].text == "hello"
+            assert hist_history_log(Settings { path: hist_join_path(dir, "missing.log") }) == "error: unable to read log file '${hist_join_path(dir, "missing.log")}'"
+            assert hist_history_log(Settings { path: dir.clone(), caption_file: hist_join_path(dir, "nope") }) == "error: unable to read caption file '${hist_join_path(dir, "nope")}'"
+            assert hist_history_log(Settings { path: dir.clone(), log_format: "darcs" }) == "error: unsupported log format 'darcs' (git,svn,hg,bzr,cvs2cl,custom)"
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        assert ok
+    }
+}

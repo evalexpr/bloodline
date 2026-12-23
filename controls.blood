@@ -1,0 +1,260 @@
+namespace bloodline
+
+@derive(Copy, Eq)
+pub enum Focus { None, File(u64), Person(u64) }
+
+pub struct View {
+    pub zoom: f64 = 1.0
+    pub pan_x: f64 = 0.0
+    pub pan_y: f64 = 0.0
+    pub rotation: f64 = 0.0
+    pub angle: f64 = 0.0
+    pub scale: f64 = 0.0
+    pub cx: f64 = 0.0
+    pub cy: f64 = 0.0
+    pub selected: Focus = .None
+    pub hovered: Focus = .None
+    pub mouse_x: f64 = -100.0
+    pub mouse_y: f64 = -100.0
+    pub drag: i32 = 0
+    pub splash: f64 = 0.0
+    pub quit: bool = false
+}
+
+@derive(Copy)
+pub struct Projection {
+    pub x: f64
+    pub y: f64
+    pub a: f64
+    pub b: f64
+}
+
+pub fn project(p: Projection, x: f64, y: f64) -> (f64, f64) {
+    (p.x + x * p.a - y * p.b, p.y + y * p.a + x * p.b)
+}
+
+@derive(Copy)
+priv struct Bounds {
+    left: f64 = 1e12
+    right: f64 = -1e12
+    top: f64 = 1e12
+    bottom: f64 = -1e12
+}
+
+priv fn extend(mut b: Bounds, x: f64, y: f64) {
+    b.left = std.num.min(x, b.left)
+    b.right = std.num.max(x, b.right)
+    b.top = std.num.min(y, b.top)
+    b.bottom = std.num.max(y, b.bottom)
+}
+
+pub fn camera(mut v: View, world: World, s: Settings, dt: f64) -> Projection needs { Math } {
+    let w = s.width.to_f64()
+    let h = s.height.to_f64()
+    let b = Bounds {}
+    let focused = false
+    for i in 0..world.users.len() {
+        let u = world.users[i]
+        if u.alpha <= 0.0 { continue }
+        if v.selected == Focus.Person(i) || (v.selected == Focus.None && s.follow_user.contains(u.name)) {
+            extend(mut b, u.x, u.y)
+            focused = true
+        }
+    }
+    if v.selected is .File(i) && i < world.files.len() {
+        let file = world.files[i]
+        if file.alpha > 0.0 {
+            extend(mut b, file.x, file.y)
+            focused = true
+        }
+    }
+    if !focused && s.camera_mode == "track" {
+        for u in world.users {
+            if u.alpha > 0.0 { extend(mut b, u.x, u.y) }
+        }
+        for f in world.files {
+            if f.alpha > 0.0 && f.age < 2.0 { extend(mut b, f.x, f.y) }
+        }
+    }
+    if b.left > b.right {
+        extend(mut b, 0.0, 0.0)
+        for f in world.files {
+            if f.alpha > 0.0 { extend(mut b, f.x, f.y) }
+        }
+        for u in world.users {
+            if u.alpha > 0.0 { extend(mut b, u.x, u.y) }
+        }
+    }
+    let dx = b.right - b.left
+    let dy = b.bottom - b.top
+    let blend = if v.scale == 0.0 { 1.0 } else { 1.0 - Math.exp(-4.0 * dt) }
+    if !s.disable_auto_rotate && !focused {
+        if dy > dx * 1.4 && dy > 120.0 && w > h { v.rotation = 1.57079632679 }
+        if dx > dy * 1.4 && dx > 120.0 { v.rotation = 0.0 }
+    }
+    v.angle += (v.rotation - v.angle) * blend * 0.4
+    let a = Math.cos(v.angle)
+    let t = Math.sin(v.angle)
+    let kx = w / (dx * a.abs() + dy * t.abs() + 120.0)
+    let ky = h / (dy * a.abs() + dx * t.abs() + 150.0)
+    let fit = match s.crop {
+        "vertical" => kx,
+        "horizontal" => ky,
+        _ => std.num.min(kx, ky)
+    }
+    let goal = std.num.min(2.2, fit / s.padding)
+    v.scale += (goal - v.scale) * blend
+    v.cx += ((b.left + b.right) * 0.5 - v.cx) * blend
+    v.cy += ((b.top + b.bottom) * 0.5 - v.cy) * blend
+    let k = v.scale * v.zoom
+    Projection {
+        x: w * 0.5 + v.pan_x - (v.cx * a - v.cy * t) * k,
+        y: h * 0.5 + v.pan_y - (v.cy * a + v.cx * t) * k,
+        a: a * k, b: t * k
+    }
+}
+
+pub fn pick(world: World, p: Projection, v: View, s: Settings) -> Focus {
+    if v.mouse_x < 0.0 || s.hide.contains("mouse") { return .None }
+    let nearest = Focus.None
+    let best = 100.0
+    if !s.hide.contains("files") {
+        for i in 0..world.files.len() {
+            let f = world.files[i]
+            if f.alpha <= 0.0 { continue }
+            let (x, y) = project(p, f.x, f.y)
+            let d = (x - v.mouse_x) * (x - v.mouse_x) + (y - v.mouse_y) * (y - v.mouse_y)
+            if d < best { best = d; nearest = .File(i) }
+        }
+    }
+    if !s.hide.contains("users") {
+        for i in 0..world.users.len() {
+            let u = world.users[i]
+            if u.alpha <= 0.0 { continue }
+            let (x, y) = project(p, u.x, u.y)
+            if (x - v.mouse_x).abs() < 14.0 * s.user_scale && (y - v.mouse_y).abs() < 14.0 * s.user_scale {
+                return .Person(i)
+            }
+        }
+    }
+    nearest
+}
+
+priv fn toggle(mut s: Settings, name: str) {
+    if s.hide.contains(name) {
+        s.hide.retain { n => n != name }
+    } else {
+        s.hide.push(name.clone())
+    }
+}
+
+priv fn change_camera(mut v: View, mut s: Settings) {
+    s.camera_mode = if s.camera_mode == "track" { "overview" } else { "track" }
+    v.pan_x = 0.0
+    v.pan_y = 0.0
+    v.selected = .None
+}
+
+pub fn keypress(k: i32, mut v: View, mut r: Replay, mut s: Settings, h: History) needs { Canvas, Math } {
+    match k {
+        27 => v.quit = true,
+        32 => r.paused = !r.paused,
+        9 => {
+            let n = r.world.users.len()
+            let first = match v.selected { .Person(i) => i + 1, _ => 0u64 }
+            for offset in 0..n {
+                let i = (first + offset) % n
+                if r.world.users[i].alpha > 0.0 { v.selected = .Person(i); break }
+            }
+        },
+        'v' => change_camera(mut v, mut s),
+        'c' => v.splash = 3.0,
+        'k' => s.key = !s.key,
+        'm' => {
+            toggle(mut s, "mouse")
+            Canvas.cursor(if s.hide.contains("mouse") { 0 } else { 1 })
+        },
+        'n' => {
+            if r.next < r.limit {
+                r.clock = h.changes[r.next].time.to_f64()
+                let paused = r.paused
+                r.paused = false
+                step(mut r, h, s, 0.0)
+                r.paused = paused
+            }
+        },
+        's' => {
+            s.hash_seed = (s.hash_seed % 2147483647) + 1
+            recolour(mut r.world, s.hash_seed)
+        },
+        'd' => {
+            let hidden = s.hide.contains("dirnames")
+            if !s.highlight_dirs { toggle(mut s, "dirnames") }
+            s.highlight_dirs = hidden
+        },
+        'u' => {
+            let hidden = s.hide.contains("usernames")
+            if !s.highlight_users { toggle(mut s, "usernames") }
+            s.highlight_users = hidden
+        },
+        'f' => {
+            let hidden = s.hide.contains("filenames")
+            if hidden || s.file_extensions { toggle(mut s, "filenames") }
+            s.file_extensions = !hidden && !s.file_extensions
+        },
+        'g' => toggle(mut s, "users"),
+        't' => toggle(mut s, "tree"),
+        'r' => toggle(mut s, "root"),
+        '<' | ',' => s.time_scale = std.num.max(0.05, s.time_scale / 1.25),
+        '>' | '.' => s.time_scale = std.num.min(32.0, s.time_scale * 1.25),
+        '+' | '=' => r.speed = std.num.min(1024.0, r.speed * 2.0),
+        '-' => r.speed = std.num.max(0.001, r.speed * 0.5),
+        1001 => { let _ = Canvas.shot() },
+        1002 => Canvas.fullscreen(),
+        1003 => v.zoom = std.num.min(30.0, v.zoom * 1.2),
+        1004 => v.zoom = std.num.max(0.05, v.zoom / 1.2),
+        1005 | 1006 => {
+            let f = progress(r) + if k == 1005 { -0.05 } else { 0.05 }
+            seek(mut r, h, s, f)
+            v.selected = .None
+        },
+        _ => ()
+    }
+}
+
+pub fn handle(kind: i32, data: [i32], mut v: View, mut r: Replay, mut s: Settings, h: History) needs { Canvas, Math } {
+    if kind == 1 { v.quit = true; return }
+    if kind == 7 {
+        if data[0] > 0 && data[1] > 0 { s.width = data[0]; s.height = data[1] }
+        return
+    }
+    if s.disable_input { return }
+    if kind == 2 { keypress(data[0], mut v, mut r, mut s, h); return }
+    if kind == 6 {
+        v.zoom = std.num.clamp(v.zoom * Math.pow(1.15, data[0].to_f64()), 0.05, 30.0)
+        return
+    }
+    let x = data[0].to_f64()
+    let y = data[1].to_f64()
+    if kind == 4 {
+        v.drag = data[2]
+        if v.drag == 2 { change_camera(mut v, mut s) }
+        if v.drag == 1 && y > s.height.to_f64() - 35.0 && !s.hide.contains("progress") { v.drag = 4 }
+    }
+    if v.drag == 4 {
+        seek(mut r, h, s, (x - 24.0) / std.num.max(1.0, s.width.to_f64() - 48.0))
+        v.selected = .None
+    } else if kind == 4 && v.drag == 1 {
+        v.selected = v.hovered
+    } else if kind == 3 && v.drag == 1 {
+        v.pan_x += x - v.mouse_x
+        v.pan_y += y - v.mouse_y
+    } else if kind == 3 && v.drag == 3 {
+        v.rotation += (x - v.mouse_x) * 0.01
+        v.angle = v.rotation
+        s.disable_auto_rotate = true
+    }
+    if kind == 5 { v.drag = 0 }
+    v.mouse_x = x
+    v.mouse_y = y
+}

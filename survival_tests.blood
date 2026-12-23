@@ -32,6 +32,8 @@ test "numstat parsing reads plain, renamed and binary entries" {
     assert stats[0].old == "a.txt" && stats[0].added == 3 && stats[0].lost == 1
     assert stats[1].old == "old.txt" && stats[1].new == "new.txt" && stats[1].lost == 2
     assert stats[2].binary
+    let tabs = numstat_entries("1\t2\ta\tb.txt\u{0}")?
+    assert tabs[0].old == "a\tb.txt"
 }
 
 test "percentages floor so partial loss never shows 100%" {
@@ -81,6 +83,10 @@ test "survival counts baseline lines kept across edits, renames and deletions" {
         assert !report.contains("move.txt ->")
         assert report.contains("  2024-01-03   89.2%  25")
         assert report.contains("  2024-01-04   75.0%  21")
+        let nested = std.path.join(dir, "nested")
+        std.sys.Fs.make_dir_all(nested)?
+        let inside = survival(Settings { path: nested, start_date: "2024-01-02 18:00:00 +0000" })?
+        assert inside.contains("Baseline text files: 4 (2 untouched, 1 changed, 1 deleted)")
 
         // Without a start date the first commit is the baseline: keep.txt is untouched.
         let first = survival(Settings { path: dir.clone() })?
