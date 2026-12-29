@@ -1,5 +1,7 @@
 # ![Bloodline](assets/header.svg)
 
+[![BloodPkg](https://bloodpkg.org/badge/evalexpr/bloodline.svg)](https://bloodpkg.org/pkg/evalexpr/bloodline/)
+
 A [Gource](https://github.com/acaudwell/Gource) rewrite in [Blood](https://github.com/anomalyco/blood). Replay Git history, export an animation, or see how much of the original code survives.
 
 ![Contributors building the Blood language repository over time](examples/blood.svg)
